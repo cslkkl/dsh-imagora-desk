@@ -64,9 +64,9 @@ if (!process.env.DSH_IMAGORA_ROOT) {
 const plugin = await import(new URL('../src/host/index.js', import.meta.url).href)
 
 let handler = null
+const registration = {}
 const ctx = {
-  get(name) {
-    if (name === 'connection') return { requestRejection: () => undefined }
+  get() {
     return undefined
   },
   effect(fn) {
@@ -74,6 +74,7 @@ const ctx = {
   },
   webServer: {
     register(options) {
+      Object.assign(registration, options)
       handler = options.handler
       return () => {
         handler = null
@@ -86,8 +87,23 @@ const ctx = {
 plugin.default.apply(ctx)
 if (!handler) throw new Error('host 半片没有注册 /imagora 路由')
 
+const results = []
+const check = (name, ok, detail = '') => {
+  results.push({ name, ok, detail })
+  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? `  ${detail}` : ''}`)
+}
+
+// 路由的准入策略必须是 required：鉴权归 Web 服务，插件自己不再拿请求头判一遍。
+// 旧写法（自查 connection.requestRejection）在 DSH 0.2.2 之后对每个请求回 403「未授权」，
+// 文件夹对话框与设置保存一起哑掉。这条断言锁住「别再退回去自己判」。
+check('路由声明 auth: required', registration.auth === 'required', `auth=${registration.auth}`)
+check('路由是 /imagora 前缀', registration.kind === 'prefix' && registration.path === '/imagora')
+
 const server = createServer((req, res) => {
-  handler(req, res).catch(error => {
+  // 真实宿主会再传一个已认证的 Peer。冒烟也传，锁住「多一个实参不会打断 handler」：
+  // handler 现在不用它，将来要按身份分流时它就在那儿。
+  const peer = { principal: { kind: 'owner' } }
+  handler(req, res, peer).catch(error => {
     res.statusCode = 500
     res.end(JSON.stringify({ error: error.message }))
   })
@@ -95,12 +111,6 @@ const server = createServer((req, res) => {
 await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
 const port = server.address().port
 const base = `http://127.0.0.1:${port}/imagora`
-
-const results = []
-const check = (name, ok, detail = '') => {
-  results.push({ name, ok, detail })
-  console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${detail ? `  ${detail}` : ''}`)
-}
 
 /** 键值逐项相等（请求体是扁平字典，键顺序不算差异） */
 const same = (a, b) => {

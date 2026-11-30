@@ -4,7 +4,10 @@
 
 ## 本目录特有约束
 
-- 每个请求都要先走 `requestRejection`；拿不到 `connection` 服务时按 403 处理，不降级放行。
+- 鉴权**不要**在 handler 里自己判：路由声明 `auth: 'required'`，由 Web 服务在分发前走
+  `webserver/authorize` → Connection 校验 Host/Origin 与登录凭证。DSH 0.2.2 起
+  `connection.requestRejection` 已移除，自查代码会对**每个**请求回 403「未授权」，
+  表现为文件夹对话框弹不出来、设置也存不上。没有鉴权提供方时 Web 服务回 503，仍然不放行。
 - 文件服务只放行 `assets/` 与 `output/` 下的路径，路径穿越一律拒绝。
 - 上游请求是唯一出网点，全部集中在 `generate.js`；其余文件不直接发网络请求。
 - 密钥只在内存里拼进请求头，不写日志、不回传前端。
@@ -20,5 +23,5 @@
 
 ## 测试
 
-改本目录必跑 `pnpm run test`（含 host 冒烟 77 项）。
+改本目录必跑 `pnpm run test`（含 host 冒烟 165 项）。
 冒烟用临时目录与自带配置夹具，不碰真实画布目录，也不发真实生图请求。

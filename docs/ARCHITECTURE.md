@@ -88,7 +88,11 @@ C 档的每一条差异都在代码注释与 [FEATURE-PARITY](FEATURE-PARITY.md)
 
 ## HTTP 契约
 
-前缀 `/imagora`，全部走 `connection.requestRejection` 鉴权，拿不到鉴权服务时一律 403。
+前缀 `/imagora`，路由声明 `auth: 'required'`：鉴权由 Web 服务在分发前完成
+（`webserver/authorize` → Connection 校验 Host/Origin 与登录凭证），插件自己不碰请求头。
+❌ 不要再写「handler 里自查 `connection.requestRejection`」——DSH 0.2.2 之后这个方法已经没了，
+自查代码对**每个**请求都回 403「未授权」，表现为文件夹对话框弹不出来、设置也存不上。
+没有鉴权提供方时 Web 服务回 503，仍然不放行。
 
 | 方法 | 路径                                                           | 说明                                                                |
 | ---- | -------------------------------------------------------------- | ------------------------------------------------------------------- |

@@ -13,20 +13,18 @@ const ROOT = process.env.DSH_IMAGORA_HOME || join(homedir(), '.dsh', 'imagora')
 export const name = 'dsh-imagora-desk'
 
 /**
- * Web 服务不替插件路由鉴权，每个请求自己走一遍 Host/Origin 与登录凭证检查；
- * 拿不到鉴权服务时一律拒绝。
- * @param {object} ctx - Cordis 上下文。
- * @param {{headers: object}} req - HTTP 请求。
- * @returns {number|undefined} 拒绝时的状态码；可以继续时为 undefined。
+ * 路由的准入策略：`required` 是 Web 服务的默认值，这里写出来是因为它是**契约**。
+ *
+ * 鉴权由 Web 服务在分发前完成（`webserver/authorize` → Connection 校验 Host/Origin
+ * 与登录凭证），拿到决定才进 handler。插件自己不再拿请求头判一遍：DSH 0.2.2 之后
+ * `connection.requestRejection` 已不存在，按旧写法自查的插件会对**每个**请求回 403
+ * 「未授权」——文件夹对话框与设置保存一起哑掉，就是这条路。
+ * 没有鉴权提供方时 Web 服务回 503，仍然不放行。
  */
-export function requestRejection(ctx, req) {
-  const connection = ctx.get('connection')
-  if (typeof connection?.requestRejection !== 'function') return 403
-  return connection.requestRejection({ headers: req.headers })
-}
+const ROUTE_AUTH = 'required'
 
 export default {
-  inject: ['webServer', 'connection'],
+  inject: ['webServer'],
   apply(ctx) {
     const store = new Store(ROOT)
     let settings = readSettings(ROOT)
@@ -54,15 +52,11 @@ export default {
         ctx.webServer.register({
           kind: 'prefix',
           path: '/imagora',
+          auth: ROUTE_AUTH,
+          // Web 服务还会多传一个 Peer（第三个实参）。这里不用它，但没有它也不影响：
+          // 身份已经由准入决定，进到 handler 就说明是已认证的所有者。
           handler: async (req, res) => {
             try {
-              const rejection = requestRejection(ctx, req)
-              if (rejection) {
-                res.statusCode = rejection
-                res.setHeader('content-type', 'application/json; charset=utf-8')
-                res.end(JSON.stringify({ error: '未授权' }))
-                return
-              }
               await ready
               await route(req, res)
             } catch (error) {

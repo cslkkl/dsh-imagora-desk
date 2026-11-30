@@ -40,7 +40,7 @@ uv tool run pre-commit run --all-files   # 手动跑一遍全部本地钩子
 - 本地钩子（commit 前）：文本卫生、prettier、eslint、tsc、host 冒烟、bundle 冒烟，全绿。
 - CI：`.github/workflows/ci.yml`，只读；末段 `git diff --exit-code -- dist/client.js` 守住产物同步。
 - CI 状态以 Actions 徽章为准，不在这里抄结论；最近一次 main 的 push 为绿。
-- 冒烟数字：host 163 项、client 32 项、UI 117 项（host 侧含预算两层 13 项、账本读写 22 项、请求体规则 14 项 + 接线 4 项（锁「配置解析给的是值而不是 normalize 包装器」）+ 界面开关 5 项 + 凭证状态 8 项 + 卡片请求体 6 项（假上游抓 body，锁「卡片按下去」与「代码直连」同一条路），其中 3 条走本机假上游做「提交→跑完→账本带参考图 id」的端到端，另有 5 条锁「空 outputDir 落到默认目录 + 写前建目录 + 卡上路径优先」；client 侧含文案图层 6 项：inject 含 locale、词典已注册、中英两份齐全、键集一致、main 声明 locale 座位、侧栏 label 是 thunk；UI 侧用真实浏览器跑验收台，`pnpm run test:ui`，其中右键菜单/框选 9 条、自动整理 3 条、缩略图 3 条、快照不写蒙版 4 条、重新认领 4 条、生成历史版面 5 条、坏数据与错误边界 7 条、设置弹窗版面 10 条（含状态行按生效来源报密钥）、切分预设/手填 5 条、对齐线坐标系 3 条、控件坞不被裁 5 条、图片组操作栏 1 条、删除不删文件 4 条、输出文件夹三入口 7 条（含图标语义 3 条）、生成回流版面 5 条（落图 / 居中 / 两轮不重叠 / 整组居中 / 同一行））。
+- 冒烟数字：host 165 项、client 32 项、UI 117 项（host 侧含路由准入 2 项（锁「auth: required」与「不许再在 handler 里自查鉴权」）、预算两层 13 项、账本读写 22 项、请求体规则 14 项 + 接线 4 项（锁「配置解析给的是值而不是 normalize 包装器」）+ 界面开关 5 项 + 凭证状态 8 项 + 卡片请求体 6 项（假上游抓 body，锁「卡片按下去」与「代码直连」同一条路），其中 3 条走本机假上游做「提交→跑完→账本带参考图 id」的端到端，另有 5 条锁「空 outputDir 落到默认目录 + 写前建目录 + 卡上路径优先」；client 侧含文案图层 6 项：inject 含 locale、词典已注册、中英两份齐全、键集一致、main 声明 locale 座位、侧栏 label 是 thunk；UI 侧用真实浏览器跑验收台，`pnpm run test:ui`，其中右键菜单/框选 9 条、自动整理 3 条、缩略图 3 条、快照不写蒙版 4 条、重新认领 4 条、生成历史版面 5 条、坏数据与错误边界 7 条、设置弹窗版面 10 条（含状态行按生效来源报密钥）、切分预设/手填 5 条、对齐线坐标系 3 条、控件坞不被裁 5 条、图片组操作栏 1 条、删除不删文件 4 条、输出文件夹三入口 7 条（含图标语义 3 条）、生成回流版面 5 条（落图 / 居中 / 两轮不重叠 / 整组居中 / 同一行））。
 - 验收台示例图是仓库里的 `harness/sample.png`（1600×1200）：内嵌兜底只有 64×64，会让所有尺寸相关验收失去意义。
 - 渲染验收台：`scripts/harness-server.mjs` + 真实浏览器，实测建卡→运行→回流、四个对话框、Del 删除、粘贴导入、生成历史、滚轮缩放、左键平移、拖拽吸附与对齐线、锁定画布、成本徽章与预算闸门、裁剪/切分/放大/蒙版四个对话框。
 - 真实出图链路验证过两次（火山 Seedream 5.0 pro，1024x1024，单张 0.20 元）：一次走 imagora 配置，一次走插件内配置。
@@ -72,6 +72,11 @@ uv tool run pre-commit run --all-files   # 手动跑一遍全部本地钩子
 - **「怎么算」的活不许在组件里另写一份**：回流的坐标曾经在 `use-canvas-tasks.ts` 里自己算 `index * 172`，而上游走 `lib/layout.ts` 的 `layoutPromptResults`。后果是第二轮生成与上一轮**坐标完全相同**（UI 冒烟量到两次都是 `x=450`），用户看到「排不整齐、还叠在一起」。凡是移植区已有的纯逻辑（`layout` / `contextMenu` / `cost` / `rankByName` …），组件只负责摆和画，算的一律回去调它。
 - 布局里写 `flex: 1` 的占位元素，选择器**不能带父级作用域**：`.im-toolbar .im-spacer` 管不到页头里的同名 span，表现为「按钮全挤左边、右侧空着」。`width` 与 `padding` 同时写时别忘了 `box-sizing: border-box`，否则宽度会多出两倍内边距。
 - **改了 `src/host/` 后「界面上没变化」不等于改漏了**：插件是软链装的，但宿主进程**只在启动时加载 host 模块**，软链只省掉重装、不省掉重载。判据是「这个产物在什么时候被读」——host 代码**启动时读一次**，client 代码按指纹在浏览器里换。所以改完 host 要 `dsh_hot_reload`（entryId 是 `include:imagora`；热重载失败会回滚）或重启宿主，改完 client 要重建 `dist/client.js` 再刷新页面。用户报过「你改了吗？为什么还是没有」——那次就是只改了文件、进程还拿着旧模块。**验证 host 侧的改动要用真实数据走一遍完整 HTTP 路径**（假 ctx 挂起 host 半端，像 `scripts/smoke-host.mjs` 那样），别只看源码。
+- **鉴权归 Web 服务，插件不许在 handler 里自查**：DSH 0.2.2 起 `connection.requestRejection` 已被
+  `webserver/authorize` → `Connection.admit` 取代。还按旧 API 自查的插件会对**每个** `/imagora/*`
+  请求回 403「未授权」——用户看到的是「选不了文件夹（No folder dialog appeared: 未授权）」+「手动输入也保存不了」
+  两个不相干的症状，其实是同一根因。路由声明 `auth: 'required'` 即可，没有鉴权提供方时 Web 服务回 503。
+  排查手法：带签名 cookie 直接打 `/imagora/config`，403 且错误体是我们自己的「未授权」就说明是这条路。
 - **不要把 Markdown 正文塞进 PowerShell 变量再交给 `gh`**：反引号在 pwsh 里是转义符（`` `b `` → 退格、`` `0 `` → NUL），正文会被吃掉或变成乱码，GitHub 收到的是一条残缺评论/PR 描述（踩过两次：一次评论只剩一句、一次 `border-box` 变成 `\order-box` 且中文变 `图��`）。**一律用 `write` 工具写成 UTF-8 文件再 `gh pr create/edit --body-file <路径>`**。另外本机 `gh` 2.96.0 没有 `--attach`，别用它挂图。
 - **CSS 里引用不存在的 `var()` 会让整条声明作废，且不报错**：`stroke: var(--x)` 在 `--x` 未定义时计算值是 `none`，元素直接消失，控制台一片安静。用户报过「新存的工作流加载后看不见线、旧的却能看见」—— 根因就是从原版存档里读进来的 `stroke: var(--edge-stroke-idle)`，而插件早把变量名收口成了 `--im-*`。所以：每条 `var()` 要么给兜底值，要么保证变量存在；从上游读进来的表现层字段一律在加载时清掉。见 [ARCHITECTURE](docs/ARCHITECTURE.md#存档与本层的边界)。
 - **节点数据是外部数据，任何读取都可能撞上 `undefined`**：工作流文件与恢复快照都可以是手改的、旧版本写的、写一半断电留下的。同一周栽了两次白屏（缺 `size` 字段、节点只剩 `{ id }`）。三层防线缺一不可：① 加载时补全/跳过（`lib/workflow.ts`）② 保存前收敛形状（`lib/recovery.ts`）③ 错误边界（`canvas/error-boundary.tsx`）。**只加字段校验不够** —— 它只能枚举已知形状，边界才兜得住未知缺陷。见 [决策](.agents/notes/2026-11-16-error-boundaries.md)。
