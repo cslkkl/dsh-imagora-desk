@@ -18,6 +18,10 @@
 
 </div>
 
+<p align="center">
+  <img src="docs/brand/hero.webp" alt="dsh-imagora-desk — 无限画布上的灵感星图（意象插画）" width="100%">
+</p>
+
 > **数据边界**　请求直连你自己填的接口，没有中转服务；密钥只写本机；图片、工作流与恢复快照全落在本地目录，可随时整个删掉。
 
 ## 界面一览
