@@ -92,6 +92,11 @@ type DialogState = {
   target?: { nodeId: string; src: string; name: string }
 }
 
+/** 新卡默认质量：与原版 CanvasPage 同一规则 —— 有 high 优先 high，否则配置第一档。 */
+function defaultPromptQuality(qualities?: string[]): string {
+  return qualities?.includes('high') ? 'high' : (qualities?.[0] ?? 'high')
+}
+
 /**
  * 画布组件。
  *
@@ -163,12 +168,12 @@ function CanvasSurface() {
    * （lib/recovery.ts），这里再堵一道：状态本身已经不可信时，不要落盘。 */
   const crashedRef = useRef(false)
 
-  /** 新建卡片与「修复缺字段的旧卡片」共用的参数缺省值（配置里的第一档）。
+  /** 新建卡片与「修复缺字段的旧卡片」共用的参数缺省值（尺寸第一档；质量优先 high）。
    *  取 ref 而不是值：加载工作流那一刻的配置才是准的（用户可能刚换过模型）。 */
   const configDefaultsRef = useRef<{ size?: string; quality?: string }>({})
   configDefaultsRef.current = {
     size: configRef.current?.sizes[0]?.value,
-    quality: configRef.current?.qualities[0],
+    quality: defaultPromptQuality(configRef.current?.qualities),
   }
 
   // 首次使用（生效来源没密钥）时直接把设置弹出来：「下载后填一次 key 就能用」靠这一步，
@@ -1127,7 +1132,7 @@ function CanvasSurface() {
                 cards,
                 {
                   sizes: cfg?.sizes ?? [],
-                  defaultQuality: cfg?.qualities[0] ?? 'high',
+                  defaultQuality: defaultPromptQuality(cfg?.qualities),
                   // 与工具栏新建同一来源：批量建的卡片也带默认输出目录（从前这里是空串）
                   defaultOutputDir: cfg?.defaultOutputDir ?? '',
                 },

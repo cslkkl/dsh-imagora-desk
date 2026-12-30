@@ -79,6 +79,19 @@ function ledgerRoot(config) {
   return sharedLedgerRoot(config)
 }
 
+/**
+ * 本机预算文件（.budget.json）所在目录。
+ *
+ * 共用模式（设置了 imagoraRoot）固定为 `<imagoraRoot>/output` —— 与原版
+ * core/cost.py 的 `BUDGET_FILE = DEFAULT_OUTPUT_DIR/.budget.json` 是同一份；
+ * 不能跟随 settings.outputDir（那是生成结果另存到哪的偏好，原版预算不看它）。
+ * 插件独用模式维持原行为：当前生效的输出目录。
+ */
+function budgetOutputDir(config) {
+  const shared = String(config?.imagoraRoot || '').trim()
+  return shared ? join(shared, 'output') : String(config?.defaultOutputDir || '').trim()
+}
+
 function publicConfig(config) {
   return {
     source: config.source,
@@ -102,6 +115,28 @@ function publicConfig(config) {
     // 是两个问题，后者不能拿来当全局状态 —— 详见 config.js 的 credential 注释。
     credential: config.credential,
     provider: config.providerView,
+  }
+}
+
+/**
+ * baseUrl 归一化 —— 只用于「是不是同一个接口」的比对，不改写实际请求地址。
+ *
+ * URL 解析器会收拢主机名大小写、协议大小写与默认端口（http:80 / https:443）；
+ * 尾斜杠在这里去掉。带 `?` / `#` 的地址不当作任何已保存地址的等价物
+ * （请求路径是直接拼在 baseUrl 后面的，query 会改变拼接结果）；裸 `?` / `#`
+ * 会被 URL 解析器吞成空 search / hash，所以按原始串先拦。
+ * 解析失败返回 '' —— 宁可判不等，也不要把存量密钥回退出去。
+ */
+export function normalizeBaseUrl(value) {
+  const raw = String(value || '').trim()
+  if (!raw) return ''
+  if (raw.includes('?') || raw.includes('#')) return ''
+  try {
+    const url = new URL(raw)
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') return ''
+    return `${url.protocol}//${url.host}${url.pathname.replace(/\/+$/, '')}`
+  } catch {
+    return ''
   }
 }
 
@@ -250,10 +285,17 @@ export function createRouter({ store, pool, getConfig, getSettings, applySetting
     if (path === '/provider/probe' && method === 'POST') {
       const body = await readJson(req)
       const settings = getSettings()
+      const config = getConfig()
       const merged = applyProviderPatch(settings, body)
-      const baseUrl = merged.baseUrl || getConfig().baseUrl
-      const apiKey = String(body.apiKey || '').trim() || merged.apiKey || getConfig().apiKey
+      const baseUrl = merged.baseUrl || config.baseUrl
       if (!baseUrl) return json(res, 400, { error: '先填接口地址' })
+      // 存量密钥只在「探测的正是它所属的那个地址」时才回退使用：否则一个已认证请求
+      // 带上任意 baseUrl，就能把 .env / 设置里的 key 以 Bearer 发到别人的主机。
+      // 回退来源 = 当前生效配置（已保存的插件内 provider，或 imagora 的 .env/profile）。
+      // 请求里明写的 apiKey 永远优先（「边填边测」不受影响）。
+      const typedKey = String(body.apiKey || '').trim()
+      const wanted = normalizeBaseUrl(baseUrl)
+      const apiKey = typedKey || (wanted && normalizeBaseUrl(config.baseUrl) === wanted ? config.apiKey : '')
       try {
         const models = await listModels(baseUrl, apiKey)
         return json(res, 200, { ok: true, models })
@@ -362,7 +404,7 @@ export function createRouter({ store, pool, getConfig, getSettings, applySetting
       // 本机预算设置（.budget.json）与「本画布上限」（settings.budget）是两件事：
       // 前者管当天/单次（原版口径，软确认），后者管这个画布累计（硬拦）。
       // 两个都给出去，看板上就能同时显示「今天花了多少 / 今天还有多少额度」。
-      const local = loadBudget(config.defaultOutputDir)
+      const local = loadBudget(budgetOutputDir(config))
       return json(res, 200, {
         ...stats,
         budget: {
@@ -379,17 +421,19 @@ export function createRouter({ store, pool, getConfig, getSettings, applySetting
       })
     }
 
-    // 本机预算设置（原版 GET/POST /api/budget）：落在当前输出目录的 .budget.json
+    // 本机预算设置（原版 GET/POST /api/budget）：共用模式固定在 <imagoraRoot>/output/.budget.json；
+    // 插件独用模式落在当前输出目录的 .budget.json
     if (path === '/budget' && method === 'GET') {
       const config = getConfig()
-      const local = loadBudget(config.defaultOutputDir)
-      return json(res, 200, { ...local, path: join(String(config.defaultOutputDir || ''), '.budget.json') })
+      const dir = budgetOutputDir(config)
+      const local = loadBudget(dir)
+      return json(res, 200, { ...local, path: join(dir, '.budget.json') })
     }
 
     if (path === '/budget' && method === 'POST') {
       const body = await readJson(req)
       const config = getConfig()
-      const next = saveBudget(config.defaultOutputDir, body)
+      const next = saveBudget(budgetOutputDir(config), body)
       return json(res, 200, { ok: true, ...next })
     }
 
@@ -435,7 +479,9 @@ export function createRouter({ store, pool, getConfig, getSettings, applySetting
       if (!prompt) return json(res, 400, { error: '提示词为空' })
       const config = getConfig()
       const size = String(body.size || config.sizes[0]?.value || '1024x1024')
-      const quality = String(body.quality || config.qualities[0] || 'high')
+      // 新卡缺省质量：与原版 CanvasPage 同规则 —— 有 high 就优先 high，否则第一档
+      const defaultQuality = config.qualities.includes('high') ? 'high' : config.qualities[0] || 'high'
+      const quality = String(body.quality || defaultQuality)
       const refIds = Array.isArray(body.refIds) ? body.refIds.map(String) : []
       const refs = []
       // 参考图要留两份信息：**绝对路径**（发上游用）与**登记 id**（写账本用）。
@@ -472,6 +518,12 @@ export function createRouter({ store, pool, getConfig, getSettings, applySetting
         }
         if (!mask.length) return json(res, 400, { error: '蒙版数据为空' })
       }
+      // 原版 core/api.py 同一条：mask 必须配至少一张底图（images/edits 契约）。
+      // 以前这里不校验，generate.js 只在 refs.length 时才走 edits —— 无底图的蒙版
+      // 被静默丢掉、按 txt2img 花一次钱出一条无关的图；明确 400，不静默降级。
+      if (mask && !refs.length) {
+        return json(res, 400, { error: '蒙版需要至少一张底图：先连一张参考图再重绘' })
+      }
       // 预算闸门（两道，语义不同，见 budget.js 文件头）：
       //
       // 1) 本画布累计上限（settings.budget）—— **硬拦**。这条先立住，是因为它管的是
@@ -489,7 +541,7 @@ export function createRouter({ store, pool, getConfig, getSettings, applySetting
       // 2) 本机每日 / 单次上限（.budget.json）—— **超限需确认**，照原版 core/cost.py。
       //    放行靠 body.allowOverBudget：前端弹出理由后由用户点「仍然提交」再发一次。
       //    判据要现读账本（今天的钱是别的进程/原版花掉的也算），不能只信前端报的数。
-      const localBudget = loadBudget(config.defaultOutputDir)
+      const localBudget = loadBudget(budgetOutputDir(config))
       if (localBudget.dailyLimit > 0 || localBudget.singleRunLimit > 0) {
         // 只要「今天花了多少」：账本时间为本地时间戳，倒序读到的前若干条已覆盖当天，
         // 但跨天数混排时不安全，这里仍取全量（按块倒序读，不会整份进内存）。

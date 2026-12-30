@@ -364,6 +364,20 @@ if (cssStart >= 0) {
 
 check('注册了 effect 清理', effects.length >= 2, effects.join(' | '))
 
+// 新卡默认质量与原版一致：优先 high（若可用），否则配置第一档。
+// 行为面由 host 冒烟（/generate 缺省值）与真实 UI 覆盖；这里锁源码接线，防止又退回 qualities[0]。
+const canvasSource = readFileSync(join(ROOT, 'src', 'client', 'canvas', 'index.tsx'), 'utf8')
+const qualityHelper = canvasSource.match(/function defaultPromptQuality[\s\S]*?\n\}/)?.[0] ?? ''
+check(
+  '新卡默认质量：优先 high（与原版 CanvasPage 同规则），新建与粘贴导入都走同一 helper',
+  qualityHelper.includes("qualities?.includes('high')") &&
+    canvasSource.includes('quality: defaultPromptQuality(configRef.current?.qualities)') &&
+    canvasSource.includes('defaultQuality: defaultPromptQuality(cfg?.qualities)') &&
+    !canvasSource.includes('quality: configRef.current?.qualities[0]') &&
+    !canvasSource.includes('defaultQuality: cfg?.qualities[0]'),
+  qualityHelper.replace(/\s+/g, ' ').slice(0, 100),
+)
+
 const failed = results.filter(row => !row.ok)
 console.log(`\n${results.length - failed.length}/${results.length} 通过`)
 if (failed.length) process.exit(1)

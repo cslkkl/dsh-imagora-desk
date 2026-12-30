@@ -94,24 +94,24 @@ C 档的每一条差异都在代码注释与 [FEATURE-PARITY](FEATURE-PARITY.md)
 自查代码对**每个**请求都回 403「未授权」，表现为文件夹对话框弹不出来、设置也存不上。
 没有鉴权提供方时 Web 服务回 503，仍然不放行。
 
-| 方法 | 路径                                                           | 说明                                                                |
-| ---- | -------------------------------------------------------------- | ------------------------------------------------------------------- |
-| GET  | `/config`                                                      | 来源、模型、尺寸表、质量档、默认输出目录、issues                    |
-| GET  | `/health`                                                      | 同上，附 `ok`                                                       |
-| POST | `/settings`                                                    | 写插件设置：`profile`（空串 = 跟随 `.env`）、`model`、`imagoraRoot` |
-| GET  | `/assets`                                                      | 已登记图片列表                                                      |
-| POST | `/upload`                                                      | 请求体是原始字节，`?name=` 给文件名                                 |
-| POST | `/asset/delete`                                                | 删登记与文件（**画布不调它**，见「删节点不删文件」）                |
-| GET  | `/file?id=`                                                    | 按登记 id 出图，路径限定在 `assets/` 与 `output/`                   |
-| POST | `/generate`                                                    | 建任务，返回 `taskId`；两道预算闸门见下                             |
-| GET  | `/task?id=`                                                    | 任务快照                                                            |
-| POST | `/task/cancel`                                                 | 排队中就地取消；运行中等当前这张结束                                |
-| POST | `/workflow/save` / GET `/workflow/list` / GET `/workflow/load` | 命名工作流                                                          |
-| POST | `/recovery/save` / GET `/recovery/latest`                      | 自动恢复快照，只留最近 5 份                                         |
-| GET  | `/history` / `/history/stats`                                  | 读账本分页 / 成本看板（附本机预算）                                 |
-| GET  | `/budget` / POST `/budget`                                     | 本机上限设置（`<输出目录>/.budget.json`，0 = 不限）                 |
-| POST | `/reveal`                                                      | 在资源管理器打开路径                                                |
-| POST | `/pick-folder`                                                 | 弹宿主的系统文件夹对话框，拿绝对路径                                |
+| 方法 | 路径                                                           | 说明                                                                                               |
+| ---- | -------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| GET  | `/config`                                                      | 来源、模型、尺寸表、质量档、默认输出目录、issues                                                   |
+| GET  | `/health`                                                      | 同上，附 `ok`                                                                                      |
+| POST | `/settings`                                                    | 写插件设置：`profile`（空串 = 跟随 `.env`）、`model`、`imagoraRoot`                                |
+| GET  | `/assets`                                                      | 已登记图片列表                                                                                     |
+| POST | `/upload`                                                      | 请求体是原始字节，`?name=` 给文件名                                                                |
+| POST | `/asset/delete`                                                | 删登记与文件（**画布不调它**，见「删节点不删文件」）                                               |
+| GET  | `/file?id=`                                                    | 按登记 id 出图，路径限定在 `assets/` 与 `output/`                                                  |
+| POST | `/generate`                                                    | 建任务，返回 `taskId`；两道预算闸门见下                                                            |
+| GET  | `/task?id=`                                                    | 任务快照                                                                                           |
+| POST | `/task/cancel`                                                 | 排队中就地取消；运行中等当前这张结束                                                               |
+| POST | `/workflow/save` / GET `/workflow/list` / GET `/workflow/load` | 命名工作流                                                                                         |
+| POST | `/recovery/save` / GET `/recovery/latest`                      | 自动恢复快照，只留最近 5 份                                                                        |
+| GET  | `/history` / `/history/stats`                                  | 读账本分页 / 成本看板（附本机预算）                                                                |
+| GET  | `/budget` / POST `/budget`                                     | 本机上限设置（共用 `<imagoraRoot>/output/.budget.json`；独用 `<输出目录>/.budget.json`；0 = 不限） |
+| POST | `/reveal`                                                      | 在资源管理器打开路径                                                                               |
+| POST | `/pick-folder`                                                 | 弹宿主的系统文件夹对话框，拿绝对路径                                                               |
 
 响应约定：成功返回对象本体，失败返回 `{ error: string }` 且带状态码。
 
@@ -119,12 +119,14 @@ C 档的每一条差异都在代码注释与 [FEATURE-PARITY](FEATURE-PARITY.md)
 
 `/generate` 上并排两道，**语义不同，不能合并**（详见 [决策](../.agents/notes/2026-11-08-budget-two-layers.md)）：
 
-| 闸门           | 存哪                             | 超限后                                                                 | 怎么区分            |
-| -------------- | -------------------------------- | ---------------------------------------------------------------------- | ------------------- |
-| 本画布累计上限 | 插件 `settings.json` 的 `budget` | 409，**硬拦**，不放过                                                  | 响应无 `overBudget` |
-| 本机日 / 单次  | `<输出目录>/.budget.json`        | 409，带 `overBudget.reason`，前端确认后带 `allowOverBudget` 重发即放行 | 响应有 `overBudget` |
+| 闸门           | 存哪                                                                     | 超限后                                                                 | 怎么区分            |
+| -------------- | ------------------------------------------------------------------------ | ---------------------------------------------------------------------- | ------------------- |
+| 本画布累计上限 | 插件 `settings.json` 的 `budget`                                         | 409，**硬拦**，不放过                                                  | 响应无 `overBudget` |
+| 本机日 / 单次  | 共用 `<imagoraRoot>/output/.budget.json`；独用 `<输出目录>/.budget.json` | 409，带 `overBudget.reason`，前端确认后带 `allowOverBudget` 重发即放行 | 响应有 `overBudget` |
 
 前端只看状态码会分不清这两种，必须读响应体。
+
+本机预算的落点：**共用模式（设置了 `imagoraRoot`）固定为 `<imagoraRoot>/output/.budget.json`**，与原版 `core/cost.py` 的 `BUDGET_FILE = DEFAULT_OUTPUT_DIR/.budget.json` 是同一份，**不跟随** `settings.outputDir`（那是生成结果另存目录）；插件独用模式才跟随当前输出目录。
 
 ## 数据流
 
@@ -140,9 +142,10 @@ C 档的每一条差异都在代码注释与 [FEATURE-PARITY](FEATURE-PARITY.md)
 
 1. 来源：插件设置 `profile` → `.env` 的 `ACTIVE_PROFILE` → `config.json` 的 `default_profile`
 2. 地址：`BASE_URL_<PROFILE>` → profile 的 `base_url`
-3. 密钥：`API_KEY_<PROFILE>` → `API_KEY` → `AIWANWU_API_KEY`
-4. 模型：插件设置 `model` → `MODEL_<PROFILE>` → profile 的 `default_model`
-5. 尺寸与价目：模型自带的 `size_options` → profile 级
+3. 接口路径：`API_PATH_<PROFILE>`（单一值同时覆盖 generations 与 edits，空白视为未设置）→ profile 的 `api_paths`
+4. 密钥：`API_KEY_<PROFILE>` → `API_KEY` → `AIWANWU_API_KEY`
+5. 模型：插件设置 `model` → `MODEL_<PROFILE>` → profile 的 `default_model`
+6. 尺寸与价目：模型自带的 `size_options` → profile 级
 
 模型 ID 里的全角连字符会折叠成半角再匹配。
 
@@ -189,6 +192,22 @@ C 档的每一条差异都在代码注释与 [FEATURE-PARITY](FEATURE-PARITY.md)
 - **工作流落盘剥掉派生的 `url` / `absPath` / `missing`**（原版 `_strip_derived_node_paths` 的做法）。派生路径写进文件后目录一搬家就失效；加载时按 `registryId` 从注册表重建 —— 原版工作流只存 `registryId`，这条回退是读它的唯一通路。
 
 `DSH_IMAGORA_HOME` 可整体改道插件自己那套目录，测试用它指到临时目录（不影响共用模式的用例：那些自己造 `<imagoraRoot>/output`）。
+
+### 注册表跨进程锁协议 v1（desk ↔ imagora 必须逐字一致）
+
+desk 与 imagora 的 Python 端会同时写同一份 `registry.json`；进程内 `serialize()` 只排队本进程，跨进程靠锁目录互斥（实现：`src/host/store.js` 的 `acquireRegistryLock` / `releaseRegistryLock` / `withRegistryLock`）。**Python 侧（`owner: "imagora-py"`）必须实现同一协议**，字段名、常量、步骤不要自创变体：
+
+- **锁目录**：`<assetsDir>/registry.json.lock/`（共用 = `<imagoraRoot>/output/.assets/registry.json.lock/`；插件独用 = `<root>/assets/registry.json.lock/`）。
+- **元文件**：`<lockDir>/owner.json`，JSON：`{v:1, owner:"desk-node"|"imagora-py", pid:<int>, token:"<32 位小写 hex>", acquiredAt:<epoch ms int>, expiresAt:<epoch ms int>}`。TTL = 10000ms（`expiresAt = acquiredAt + 10000`）；获取 deadline = 15000ms；重试退避 20–80ms 带抖动。
+- **获取**：
+  1. `mkdir(lockDir)` 原子成功 → 写 `owner.json`（写失败尽量清掉 lockDir 并抛原错）→ 进入临界区。
+  2. 已存在（EEXIST）：读 `owner.json`。元数据有效（`v=1`、`owner`、`pid`、`token`、`acquiredAt`、`expiresAt` 齐全）且 `now < expiresAt` → 退避重试；元数据缺失/半写/损坏但锁目录 mtime 距今 < 2000ms → 也退避重试（对方正在拿锁）。
+  3. 过期（或元数据坏且目录 mtime 超 2s）：把 `lockDir` 原子 rename 到 `<lockDir>.stale.<myToken>`（Windows 对 EPERM/EACCES/EBUSY 有界重试；ENOENT 视为别人先动，继续重试）。成功后读被挪走目录里的 `owner.json`：① 有效且 token 与刚才读到的过期 owner 相同 → 递归删除 stale 目录，回到步骤 1；② 有效但 token 不同（期间换了新主人；含观察时缺失而挪走后有效）→ **不删对方锁**，若原 `lockDir` 不存在则尝试 rename 回去（否则保留 stale 目录不删），继续退避重试；③ owner 缺失/损坏 → `stat(staleDir)`，仅当 `now - staleDir.mtimeMs >= 2000ms` 才当陈旧空壳递归删除并回到步骤 1；仍新鲜（<2s，可能是新主人刚 mkdir、`owner.json` 尚未写入）一律**不删**，原 `lockDir` 不存在时尽量 rename 回原路径，退避重试。
+  4. deadline 到仍未拿到 → 抛明确中文错误「注册表正被其他进程写入，请稍后重试（registry.json.lock）」（`code=EREGISTRYLOCK`），**绝不无锁写**。
+- **释放（先挪走再校验，防 TOCTOU）**：`rename(lockDir, <lockDir>.release.<myToken>)`（Windows 对 EPERM/EACCES/EBUSY 有界重试；ENOENT/失败 → 返回 false，不删任何东西）→ 读挪走目录内 `owner.json`：① `token === 自己` → 递归删除 release 目录，返回 true；② `token` 不同或缺失 → **不删**；若原 `lockDir` 不存在则尝试把 release 目录 rename 回原路径（否则保留 release 目录不删），返回 false。绝不删不属于自己的锁。所有获取到锁的操作 try/finally 释放。
+- **desk 侧接线**：`serialize()` 进程内队列内再调 `withRegistryLock()`；覆盖 `register` / `registerLocked` / `saveAsset` / `removeAsset` / 公开 `writeRegistry`（临界区内部实现 `registerInLock` / `writeRegistryFile`）。`writeRegistry(assets)` 是**低层整表覆盖接口，只供测试 / 初始化用**（同样排队并抢锁）；生产写路径只用 `register` / `saveAsset` / `removeAsset` 的读-改-写。
+- **fail-closed**：变更路径用 `readRegistryStrict()` —— 文件 ENOENT → 空表；JSON 损坏、结构非法、权限/IO 错误 → 抛错（`EREGISTRYCORRUPT` 或原 errno），**不写回、不覆盖原文件**。strict 下逐条校验 entry：v2 `images`、插件 v1 `assets`、原版 v1 裸 dict 中遇到非对象 / 数组 / null / 缺合法 `id` 一律 `EREGISTRYCORRUPT`，**不静默 continue / 过滤丢弃**。展示路径 `readRegistry()` 保持宽容（读盘带短重试）。锁目录与 `owner.json` 只存在于 assetsDir，`readRegistry` 只读 `registry.json` 本身，不会把锁当资产/数据。
+- **原子写**：`registry.json`、资产本体、工作流都用同目录唯一临时文件（`<file>.<pid>.<rand>.tmp`）→ `renameWithRetry` → 失败清理 tmp；不与 Python 的固定 `registry.json.tmp` 撞名。
 
 ## 样式
 
