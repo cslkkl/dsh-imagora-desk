@@ -53,7 +53,7 @@ https://toolboxonline.online/dsh-imagora-desk/index.json
 dsh plugin --profile web add git+https://github.com/cslkkl/dsh-imagora-desk.git
 
 # 或用 Release 包
-dsh plugin --profile web add https://github.com/cslkkl/dsh-imagora-desk/releases/download/v0.1.0/dsh-imagora-desk-0.1.0.tgz
+dsh plugin --profile web add https://github.com/cslkkl/dsh-imagora-desk/releases/download/v0.2.0/dsh-imagora-desk-0.2.0.tgz
 ```
 
 装完刷新页面，左侧面板列表出现「自由画布」。若没有，重启一次 `dsh web`（页面的 client 清单在启动时计算）。
@@ -93,9 +93,10 @@ dsh plugin --profile web add https://github.com/cslkkl/dsh-imagora-desk/releases
 
 设置里填上 Imagora 目录（含 `config.json` 的那个文件夹），插件就**直接读写它那一份**，不复制、不建快捷方式：
 
-- 接口地址、密钥、模型：读它的 `config.json` / `providers.local.json` / `.env`。
+- 接口地址、密钥、模型、接口路径：读它的 `config.json` / `providers.local.json` / `.env`（`.env` 里的 `API_PATH_<PROFILE>` 覆盖同时作用于 generations 与 edits）。
 - 工作流：读写它的 `output/workflows/`；生成历史读它的账本 `logs/generation.jsonl`。
-- 预算：与本机那份 `.budget.json` 共读，两边改都立刻可见。
+- 自动恢复快照：落在它的 `output/workflows/.recovery/`，共用时按原版可识别的 `recovery_<纳秒>_<序号>.json` 命名，原版也能恢复。
+- 预算：固定与它的 `output/.budget.json` 共读（不随「默认输出文件夹」走），两边改都立刻可见。
 
 目录留空就只用插件自己的 `~/.dsh/imagora/`，两者互不影响，随时可以在设置里切回去。
 

@@ -272,7 +272,7 @@ export const saveProvider = (patch: ProviderPatch) => request<ImagoraConfig>('pr
 export const probeProvider = (input: { baseUrl?: string; apiKey?: string }) =>
   request<{ ok: boolean; models: string[]; error?: string }>('provider/probe', jsonBody(input))
 
-/* ---------------- 本机预算设置（<输出目录>/.budget.json） ----------------
+/* ---------------- 本机预算设置（共用模式固定 <imagoraRoot>/output/.budget.json；独用模式跟随输出目录） ----------------
  *
  * 与原版 core/cost.py 同一份文件、同一套语义：**超限需确认**，不是硬拦。
  * 与 setBudget（settings.budget，本画布累计上限、硬拦）是两件事：

@@ -315,7 +315,7 @@ export function HistoryDialog({ onClose, onImport, imagoraRoot }: HistoryDialogP
                   ))}
                 </div>
 
-                {/* 本机预算设置：写 <输出目录>/.budget.json，与原版同一份文件。
+                {/* 本机预算设置：共用模式固定写 <imagoraRoot>/output/.budget.json（独用模式跟随输出目录），与原版同一份文件。
                     语义是「超限需确认」不是硬拦（见 src/host/budget.js 文件头）。 */}
                 <div className="im-history-budget">
                   <label className="im-history-budget-field">

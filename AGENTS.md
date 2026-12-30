@@ -50,7 +50,7 @@ uv tool run pre-commit run --all-files   # 手动跑一遍全部本地钩子
 - [x] 市场可搜索：自托管索引 + GitHub Pages，实测搜到并安装成功。发 npm 只是可选增强（`dsh plugin add dsh-imagora-desk` 直接装）
 - [x] 自动化 UI 测试：`pnpm run test:ui` 用真实浏览器跑 117 条断言；host 侧另有 6 条任务池 TTL 断言（弹窗结构 / 提示词浮层 / 蒙版底图 / 预算输入 / 生成历史版面 / 右键菜单与框选 / 自动整理 / 中文输入法 / 重新认领 / 删除不删文件 / 输出文件夹三入口 / 无页面异常）。浏览器找不到时打 SKIP 退 0，CI 仍只跑 `pnpm run test`
 - [x] 生成历史「双源并存」：插件出的图现在按 `core/logging.py` 的格式追加进同一份账本（`src/host/ledger.js`），历史里能看见；写入闸门见下
-- [x] 生成历史成本条的「每日上限 / 单次上限」输入框（原版 CostBoard）：落在 `<输出目录>/.budget.json`，与原版共读一份；语义是「超限需确认」，见 [决策](.agents/notes/2026-11-08-budget-two-layers.md)
+- [x] 生成历史成本条的「每日上限 / 单次上限」输入框（原版 CostBoard）：共用模式固定落 `<imagoraRoot>/output/.budget.json`（对齐原版 `core/cost.py`，不跟随默认输出文件夹），插件独用模式落 `<输出目录>/.budget.json`；语义是「超限需确认」，见 [决策](.agents/notes/2026-11-08-budget-two-layers.md)
 - [x] 生成历史里提示词的鼠标悬浮：改用原版 `PromptCell`（2 行截断，真被截断才出跟随鼠标的深色浮层）
 - [x] 设置弹窗改原版结构：两个下拉 +「生效中」只读表（照 `ConfigEditorModal`，未恢复三页签）。2026-11-16 再改一轮：三组一屏、草稿 + footer 一次提交（删掉字段自带的 4 个提交按钮）、两列栅格、接口字段按来源渐进披露；顺带修好「模型下拉初值取到空串」与「切模型保存不了」两个 bug
 - [x] 其余弹窗收口：比例与涂/擦模式用原版 `chip--sm`、粘贴导入换原版预览卡、帮助弹窗照原版文案
@@ -85,6 +85,7 @@ uv tool run pre-commit run --all-files   # 手动跑一遍全部本地钩子
 - **`CANVAS_CSS` 是模板字面量，注释里不能出现反引号**：一个反引号就等于提前结束字符串，之后整个文件语法崩掉，报错还会指到别处（TS1005 / TS1351 / TS1443 一串）。写 CSS 注释时把代码片段的反引号换成普通引号或全角引号。
 - **节点卡不许有 `will-change`，入场动画必须按类门控**：两者都会把卡提升成合成层，而合成层按提升那一刻的倍率栅格化 —— 画布缩放改的是 viewport 的 `scale`，合成层不跟着重栅格，结果就是「缩小再放大后文字一直是糊的，点一下才清晰」，卡片多了还会「加载很慢」。真宿主里量到过 22/22 张卡同时带 `will-change: transform` 和永久挂着的 `im-enter-up`。上游 Imagora 全文件 0 处 `will-change`，动画只挂在 `.enter-up` / `.node-enter` 上。三条冒烟断言锁住。见 [ARCHITECTURE](docs/ARCHITECTURE.md#画布节点不许提升成合成层)。
 - **插件是软链到主检出（`D:\ProjectSomething\dsh-imagora-desk`）的**：在工作树（`git worktree`）里构建 `dist/client.js`，真实宿主页面读不到 —— 它仍然加载主检出那份。要在真页面里验证就得在主检出上构建（或用工作树时把 dist 复制过去）。本次排查就因此白跑了一轮：改在工作树、验在主检出，看到的是没改之前的状态。
+- **共享注册表写入必须走跨进程锁协议 v1**：desk（`src/host/store.js` 的 `serialize` → `withRegistryLock`）与 imagora Python 端（`owner: "imagora-py"`）共用 `<assetsDir>/registry.json.lock/owner.json` 协议（TTL 10000ms、deadline 15000ms、重试 20–80ms、stale rename `<lockDir>.stale.<myToken>`：**只有挪走后 owner token 仍相同、或 owner 缺失且 staleDir mtime 已超 2s 才可删；新鲜无 owner 目录必须 rename 回去不删**；释放先 `rename(lockDir, <lockDir>.release.<myToken>)` 校验 token 再只删自己那份）。字段与步骤以 [ARCHITECTURE](docs/ARCHITECTURE.md#注册表跨进程锁协议-v1desk--imagora-必须逐字一致) 为准；**任何会写 registry.json 的新路径都必须包在 `serialize` + `withRegistryLock` 里，变更路径读注册表只用 `readRegistryStrict`（损坏/非法 entry fail-closed，不覆盖原文件），不许改回无条件覆盖写**；`writeRegistry(assets)` 仅低层测试/初始化整表覆盖，生产写只用 `register` / `saveAsset` / `removeAsset`；锁目录/`owner.json` 不得被当资产。
 
 ## 文档地图
 

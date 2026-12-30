@@ -2,6 +2,7 @@
 // 不提交真实生图任务（不花钱），只验证配置解析、上传、文件服务、错误分支与工作流落盘。
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
+import { readFile } from 'node:fs/promises'
 import {
   existsSync,
   mkdirSync,
@@ -19,8 +20,9 @@ import { publicErrorBody } from '../src/host/errors.js'
 import { readLedger, summarize } from '../src/host/history.js'
 import { sniffExt } from '../src/host/generate.js'
 import { buildPayload, checkBlock, normalizeTransport, sends } from '../src/host/payload.js'
-import { Store } from '../src/host/store.js'
+import { Store, renameWithRetry } from '../src/host/store.js'
 import { LEDGER_NAME, appendGeneration, buildRecord, displayPath, ledgerRoot } from '../src/host/ledger.js'
+import { normalizeBaseUrl } from '../src/host/routes.js'
 
 // 用临时目录跑：不往真实画布目录里塞测试资产与恢复快照
 const SANDBOX = mkdtempSync(join(tmpdir(), 'dsh-imagora-smoke-'))
@@ -536,6 +538,134 @@ try {
   })
   check('POST /provider/probe 缺地址返回 400', probeMissing.status === 400)
 
+  // ---------------- /provider/probe：存量密钥只在「同一个地址」上回退 ----------------
+  //
+  // 回归（安全）：探测接口曾经 `body.apiKey || merged.apiKey || getConfig().apiKey`，
+  // 于是任意已认证请求带一个自己的 baseUrl、不带 key，就能让宿主把 .env / 设置里的
+  // 存量密钥以 Bearer 发到那个地址。现在只有 baseUrl 与已保存 provider（或当前生效的
+  // imagora 配置）规范化后相等时才允许回退；否则只用请求里明写的 apiKey。
+  {
+    const probeSeen = []
+    const probeRecorder = createServer((req, res) => {
+      probeSeen.push({ path: String(req.url), auth: String(req.headers.authorization || '') })
+      res.setHeader('content-type', 'application/json')
+      res.end(JSON.stringify({ data: [{ id: 'probe-model' }] }))
+    })
+    await new Promise(resolve => probeRecorder.listen(0, '127.0.0.1', resolve))
+    const probeOrigin = `http://127.0.0.1:${probeRecorder.address().port}`
+    const probe = body =>
+      fetch(`${base}/provider/probe`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      })
+    const lastAuth = () => probeSeen[probeSeen.length - 1]?.auth ?? ''
+
+    check(
+      'probe 归一化：主机名/协议大小写、默认端口、尾斜杠视为同一地址',
+      normalizeBaseUrl('HTTP://Example.COM:80/v1/') === normalizeBaseUrl('http://example.com/v1') &&
+        normalizeBaseUrl('https://example.com:443/v1') === 'https://example.com/v1' &&
+        normalizeBaseUrl('  http://example.com/v1///  ') === 'http://example.com/v1',
+    )
+    check(
+      'probe 归一化：不同路径/协议不算同一地址，非法或带 query 的返回空',
+      normalizeBaseUrl('http://example.com/v1') !== normalizeBaseUrl('http://example.com/v1/images') &&
+        normalizeBaseUrl('http://example.com/v1') !== normalizeBaseUrl('https://example.com/v1') &&
+        normalizeBaseUrl('http://example.com/v1?x=1') === '' &&
+        normalizeBaseUrl('not a url') === '',
+    )
+    check(
+      'probe 归一化：裸 ? 不算等价地址（URL 解析器会吞成空 search）',
+      normalizeBaseUrl('http://example.com/v1?') === '',
+      JSON.stringify(normalizeBaseUrl('http://example.com/v1?')),
+    )
+    check(
+      'probe 归一化：裸 # 不算等价地址（URL 解析器会吞成空 hash）',
+      normalizeBaseUrl('http://example.com/v1#') === '',
+      JSON.stringify(normalizeBaseUrl('http://example.com/v1#')),
+    )
+
+    // 1) 已保存的插件内 provider：同地址（仅尾斜杠差异）→ 回退存量的 provider key
+    const savedProvider = await fetch(`${base}/provider`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ baseUrl: `${probeOrigin}/saved`, apiKey: 'sk-stored-provider', model: 'probe-model' }),
+    }).then(res => res.json())
+    check('probe：已保存 provider 生效', savedProvider.source === 'plugin', savedProvider.source)
+
+    probeSeen.length = 0
+    const sameSaved = await probe({ baseUrl: `${probeOrigin}/saved/`, apiKey: '' })
+    check(
+      'probe：同地址（仅尾斜杠差异）回退已保存 provider 的密钥',
+      sameSaved.status === 200 && lastAuth() === 'Bearer sk-stored-provider',
+      `${sameSaved.status} auth=${lastAuth() ? 'present' : '(none)'}`,
+    )
+
+    // 2) 不同地址 + 没填 key → 绝不回退存量密钥
+    probeSeen.length = 0
+    const otherNoKey = await probe({ baseUrl: `${probeOrigin}/elsewhere`, apiKey: '' })
+    check(
+      'probe：不同地址且未填 key → 不带任何存量密钥',
+      otherNoKey.status === 200 && lastAuth() === '',
+      `${otherNoKey.status} auth=${lastAuth() ? 'present' : '(none)'}`,
+    )
+
+    // 3) 不同地址 + 请求里明写 key → 用明写的（「边填边测」仍可用）
+    probeSeen.length = 0
+    const otherTyped = await probe({ baseUrl: `${probeOrigin}/elsewhere`, apiKey: 'sk-typed-by-user' })
+    check(
+      'probe：不同地址但请求里明写 key → 用明写的 key',
+      otherTyped.status === 200 && lastAuth() === 'Bearer sk-typed-by-user',
+      `${otherTyped.status} auth=${lastAuth() ? 'present' : '(none)'}`,
+    )
+
+    // 4) 当前生效的是 imagora 配置（.env 里的 key）：同地址回退、别处不回退
+    await fetch(`${base}/provider`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ reset: true }),
+    })
+    const probeRoot = mkdtempSync(join(tmpdir(), 'imagora-probe-'))
+    writeFileSync(
+      join(probeRoot, 'config.json'),
+      JSON.stringify({
+        default_profile: 'pr',
+        profiles: { pr: { label: 'probe 夹具', base_url: `${probeOrigin}/imagora`, default_model: 'probe-model' } },
+      }),
+    )
+    writeFileSync(join(probeRoot, '.env'), 'API_KEY_PR=sk-from-imagora-env\nACTIVE_PROFILE=pr\n')
+    await fetch(`${base}/settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ imagoraRoot: probeRoot }),
+    })
+
+    probeSeen.length = 0
+    const sameImagora = await probe({ baseUrl: `${probeOrigin}/imagora/`, apiKey: '' })
+    check(
+      'probe：同地址回退当前 imagora 配置（.env）的密钥',
+      sameImagora.status === 200 && lastAuth() === 'Bearer sk-from-imagora-env',
+      `${sameImagora.status} auth=${lastAuth() ? 'present' : '(none)'}`,
+    )
+
+    probeSeen.length = 0
+    const otherImagora = await probe({ baseUrl: `${probeOrigin}/elsewhere`, apiKey: '' })
+    check(
+      'probe：当前走 imagora 配置时，不同地址也不带 .env 密钥',
+      otherImagora.status === 200 && lastAuth() === '',
+      `${otherImagora.status} auth=${lastAuth() ? 'present' : '(none)'}`,
+    )
+
+    // 复原：imagora 目录留空，回到冒烟其余用例依赖的 DSH_IMAGORA_ROOT 夹具
+    await fetch(`${base}/settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ imagoraRoot: '' }),
+    })
+    probeRecorder.close()
+    rmSync(probeRoot, { recursive: true, force: true })
+  }
+
   // 预算：设了上限后，超额的提交必须被拦（409），否则等于「钱已经花了才发现」
   const withBudget = await fetch(`${base}/settings`, {
     method: 'POST',
@@ -1012,6 +1142,56 @@ try {
     pathRow?.url ?? '(无 url)',
   )
 
+  // 恢复快照落盘：与工作流同一条规则，图片节点剥掉派生路径 url / absPath / missing。
+  // 原版 recovery 加载只在 registry 命中时覆盖字段，陈旧 url/missing 写进文件后资产一被删/移
+  // 就会出现旧图或错徽标；desk 读取时由 hydrate() 按注册表现算补回。
+  const sharedRecSave = await fetch(`${base}/recovery/save`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ nodes: sharedLoad.nodes ?? [], edges: [] }),
+  }).then(res => res.json())
+  check(
+    'P3a：共用模式恢复快照落盘剥掉派生字段（无 url / absPath / missing，仍存 registryId）',
+    sharedRecSave.ok === true &&
+      sharedLoad.nodes?.[0]?.data?.url &&
+      sharedLoad.nodes?.[0]?.data?.absPath &&
+      (() => {
+        const raw = JSON.parse(
+          readFileSync(join(SHARED_ROOT, 'output', 'workflows', '.recovery', `${sharedRecSave.name}.json`), 'utf8'),
+        )
+        const data = raw.nodes?.[0]?.data ?? {}
+        return (
+          raw.nodes?.[0]?.type === 'image' &&
+          data.registryId === SHARED_ID &&
+          !('url' in data) &&
+          !('absPath' in data) &&
+          !('missing' in data)
+        )
+      })(),
+    (() => {
+      try {
+        const raw = JSON.parse(
+          readFileSync(join(SHARED_ROOT, 'output', 'workflows', '.recovery', `${sharedRecSave.name}.json`), 'utf8'),
+        )
+        return JSON.stringify(Object.keys(raw.nodes?.[0]?.data ?? {}))
+      } catch {
+        return '(no file)'
+      }
+    })(),
+  )
+  const sharedRecLatest = await fetch(`${base}/recovery/latest`).then(res => res.json())
+  const sharedRecImg = sharedRecLatest.nodes?.find(node => node?.type === 'image')
+  check(
+    'P3a：desk /recovery/latest 加载时重新 hydrate（url/absPath 补回、missing=false）',
+    sharedRecLatest.ok === true &&
+      sharedRecImg?.data?.registryId === SHARED_ID &&
+      typeof sharedRecImg?.data?.url === 'string' &&
+      sharedRecImg.data.url.includes(SHARED_ID) &&
+      Boolean(sharedRecImg?.data?.absPath && existsSync(sharedRecImg.data.absPath)) &&
+      sharedRecImg?.data?.missing === false,
+    JSON.stringify({ url: sharedRecImg?.data?.url, missing: sharedRecImg?.data?.missing }),
+  )
+
   const historyStats = await fetch(`${base}/history/stats`).then(res => res.json())
   check(
     '共用模式：/history/stats 按原始行聚合（成功行算费用）',
@@ -1347,8 +1527,10 @@ try {
 
     // 原版命名 5 份，mtime 压到 2026-11-09（旧的）
     const oldSeconds = 1_762_688_795
+    const oldNames = []
     for (let i = 1; i <= 5; i += 1) {
       const file = join(recoveryDir, `recovery_179421759573960790${i}_0001.json`)
+      oldNames.push(`recovery_179421759573960790${i}_0001.json`)
       writeFileSync(
         file,
         JSON.stringify({
@@ -1365,17 +1547,21 @@ try {
 
     const store = new Store(recoveryRoot)
     store.setSharedRoot(recoveryRoot)
-    await store.saveRecovery({
+    const saved = await store.saveRecovery({
       nodes: [{ id: 'fresh', type: 'prompt', position: { x: 1, y: 2 }, data: { prompt: '新内容' } }],
       edges: [],
     })
 
     const afterSave = readdirSync(recoveryDir).filter(name => name.endsWith('.json'))
-    check('快照：插件刚写的那份没被轮转删掉', afterSave.length === 6, `${afterSave.length} 个：${afterSave.join(',')}`)
+    check(
+      '快照：插件刚写的那份没被轮转删掉',
+      afterSave.length === 6 && afterSave.includes(`${saved.name}.json`),
+      `${afterSave.length} 个：${afterSave.join(',')}`,
+    )
     check(
       '快照：原版那 5 份一个没动',
-      afterSave.filter(name => name.startsWith('recovery_')).length === 5,
-      String(afterSave.filter(name => name.startsWith('recovery_')).length),
+      oldNames.every(name => afterSave.includes(name)) && afterSave.length === 6,
+      String(afterSave.filter(name => oldNames.includes(name)).length),
     )
 
     const latest = await store.latestRecovery()
@@ -1386,7 +1572,8 @@ try {
     )
 
     // 最新一份损坏 → 跳过它继续往下找（旧实现直接抛，画布表现为打不开）
-    const mine = afterSave.find(name => !name.startsWith('recovery_'))
+    // 共用模式改成原版命名后，用 saveRecovery 返回的 name 定位刚写的那份（它是 mtime 最新的）
+    const mine = `${saved.name}.json`
     writeFileSync(join(recoveryDir, mine), '{ 半个 JSON', 'utf8')
     const afterBroken = await store.latestRecovery()
     check(
@@ -1523,6 +1710,223 @@ try {
 
   rmSync(SHARED_ROOT, { recursive: true, force: true })
 
+  // ---------------- 注册表并发写入：读-改-写整体串行 + 临时文件唯一 ----------------
+  //
+  // 回归（H1，进程内部分）：register / removeAsset / saveAsset 曾经在写队列外先
+  // readRegistry、再排队 writeRegistry —— 并发完成的任务各自读到同一份旧表，后写的
+  // 覆盖先写的，条目静默丢失。另外共用模式下临时文件名固定为 registry.json.tmp，
+  // 与原版 Python 的 save_registry 撞名：可能把对方半写的临时文件 rename 成注册表。
+  // 这里在临时目录里真并发跑一遍，锁住「一条不丢」与「不碰别人的固定 tmp」。
+  {
+    const raceRoot = mkdtempSync(join(tmpdir(), 'imagora-registry-race-'))
+    const raceStore = new Store(join(raceRoot, 'plugin'))
+    raceStore.setSharedRoot(raceRoot)
+    await raceStore.init()
+
+    // 模拟原版进程此刻正写到一半的固定临时文件：desk 不得覆盖/rename 它，也不得留下自己的 tmp
+    const foreignTmp = join(raceStore.assetsDir, 'registry.json.tmp')
+    const foreignBody = '{"images": {"half": "written by python"'
+    writeFileSync(foreignTmp, foreignBody, 'utf8')
+
+    // 每张内容不同（只改尾字节，只为让 sha1 不同；这些字节不会被解码）
+    const makePng = tag => {
+      const bytes = Buffer.from(PNG)
+      bytes[bytes.length - 1] = tag
+      return bytes
+    }
+
+    const N = 12
+    const saved = await Promise.all(
+      Array.from({ length: N }, (_, i) => raceStore.saveAsset(makePng(i + 1), `race-${i}.png`, { origin: 'upload' })),
+    )
+    const afterSave = JSON.parse(readFileSync(raceStore.registryPath, 'utf8'))
+    const savedIds = saved.map(entry => entry.id)
+    check(
+      '注册表并发：并发 saveAsset 全部登记（不丢条目）',
+      new Set(savedIds).size === N &&
+        Object.keys(afterSave.images ?? {}).length === N &&
+        savedIds.every(id => id in afterSave.images),
+      `${Object.keys(afterSave.images ?? {}).length}/${N} 条`,
+    )
+
+    // register 本身（调用方直接登记文件）同样整段串行：N 个不同文件并发登记
+    const regDir = join(raceStore.outputDir, 'race-regs')
+    mkdirSync(regDir, { recursive: true })
+    const regPaths = Array.from({ length: N }, (_, i) => {
+      const file = join(regDir, `reg-${i}.png`)
+      writeFileSync(file, makePng(100 + i))
+      return file
+    })
+    await Promise.all(regPaths.map(file => raceStore.register(file, { origin: 'upload' })))
+    const afterRegister = JSON.parse(readFileSync(raceStore.registryPath, 'utf8'))
+    check(
+      '注册表并发：并发 register 全部保留',
+      Object.keys(afterRegister.images ?? {}).length === 2 * N,
+      `${Object.keys(afterRegister.images ?? {}).length}/${2 * N} 条`,
+    )
+
+    // 并发删除也走同一条队列：不能互相把「刚删掉的」又写回来
+    const removal = await Promise.all(savedIds.map(id => raceStore.removeAsset(id)))
+    const afterRemove = JSON.parse(readFileSync(raceStore.registryPath, 'utf8'))
+    check(
+      '注册表并发：并发 removeAsset 全部生效（不复活已删条目）',
+      removal.every(Boolean) &&
+        Object.keys(afterRemove.images ?? {}).length === N &&
+        savedIds.every(id => !(id in afterRemove.images)),
+      `${Object.keys(afterRemove.images ?? {}).length} 剩余`,
+    )
+
+    const leftovers = readdirSync(raceStore.assetsDir).filter(name => name.endsWith('.tmp'))
+    check(
+      '注册表写入：唯一临时名，不碰原版固定 registry.json.tmp、不留自己的 tmp',
+      leftovers.length === 1 &&
+        leftovers[0] === 'registry.json.tmp' &&
+        readFileSync(foreignTmp, 'utf8') === foreignBody,
+      leftovers.join(',') || '(none)',
+    )
+    check(
+      '注册表写入：共用模式仍是原版认得的 v2 包装',
+      afterRemove.schemaVersion === 2,
+      String(afterRemove.schemaVersion),
+    )
+
+    rmSync(raceRoot, { recursive: true, force: true })
+  }
+
+  // ---------------- 注册表落盘 rename：Windows 并发紧读 → EPERM/EACCES/EBUSY 有界重试 ----------------
+  //
+  // 回归（P2）：writeRegistryFile 直接 `await rename(tmp, registry)`。Windows 上
+  // /assets、workflow assetIndex 在队列外直接 readFile(registry.json)，紧读时覆盖式
+  // rename 会偶发 EPERM（复验实测 80 次写 7–10 次）；tasks.js 的 saveAsset 若因此失败
+  // 会把已生成的图标 failed、/upload 会 500。这里注入假 rename 确定性地锁住重试策略，
+  // 再加一条真实并发读写的集成用例确认写入不丢条目、读者不会读到半截 JSON。
+  {
+    const transient = code => Object.assign(new Error(`${code}: simulated`), { code })
+
+    const epermCalls = []
+    const epermSleeps = []
+    let epermLeft = 2
+    await renameWithRetry('tmp', 'dst', {
+      rename: async () => {
+        epermCalls.push(1)
+        if (epermLeft-- > 0) throw transient('EPERM')
+      },
+      sleep: async ms => epermSleeps.push(ms),
+    })
+    check(
+      '注册表 rename 重试：EPERM 两次后第三次成功即止（退避 10,20ms）',
+      epermCalls.length === 3 && JSON.stringify(epermSleeps) === JSON.stringify([10, 20]),
+      `${epermCalls.length} 次尝试 / 退避 ${epermSleeps.join(',')}ms`,
+    )
+
+    const codeResults = []
+    for (const code of ['EACCES', 'EBUSY']) {
+      let calls = 0
+      let left = 1
+      const sleeps = []
+      await renameWithRetry('tmp', 'dst', {
+        rename: async () => {
+          calls += 1
+          if (left-- > 0) throw transient(code)
+        },
+        sleep: async ms => sleeps.push(ms),
+      })
+      codeResults.push(`${code}:${calls === 2 && sleeps.length === 1 ? 'ok' : `${calls}/${sleeps.length}`}`)
+    }
+    check(
+      '注册表 rename 重试：EACCES / EBUSY 同样各重试一次后成功',
+      codeResults.every(row => row.endsWith(':ok')),
+      codeResults.join(', '),
+    )
+
+    const original = transient('EPERM')
+    const failSleeps = []
+    let failCalls = 0
+    let caught = null
+    try {
+      await renameWithRetry('tmp', 'dst', {
+        rename: async () => {
+          failCalls += 1
+          throw original
+        },
+        sleep: async ms => failSleeps.push(ms),
+      })
+    } catch (error) {
+      caught = error
+    }
+    check(
+      '注册表 rename 重试：最终失败抛原错、尝试有界（6 次 / 退避 10,20,30,50,50ms）',
+      caught === original && failCalls === 6 && JSON.stringify(failSleeps) === JSON.stringify([10, 20, 30, 50, 50]),
+      `calls=${failCalls} sleeps=${failSleeps.join(',')}`,
+    )
+
+    const noRetryCalls = []
+    let noRetrySleeps = 0
+    let noRetryError = null
+    try {
+      await renameWithRetry('tmp', 'dst', {
+        rename: async () => {
+          noRetryCalls.push(1)
+          throw transient('ENOENT')
+        },
+        sleep: async () => {
+          noRetrySleeps += 1
+        },
+      })
+    } catch (error) {
+      noRetryError = error
+    }
+    check(
+      '注册表 rename 重试：非瞬时错误（ENOENT）不重试、直接抛',
+      noRetryCalls.length === 1 && noRetrySleeps === 0 && noRetryError?.code === 'ENOENT',
+      `calls=${noRetryCalls.length} sleeps=${noRetrySleeps}`,
+    )
+
+    // 真实并发读写压力：写侧 24 次连续 saveAsset，读侧不停地 readFile + JSON.parse
+    // （模拟 /assets 与 assetIndex 的队列外直读）。读者允许碰上瞬时读错误，
+    // 但只要解析到一次半截 JSON 就算失败（rename 必须是原子的）。
+    const stressRoot = mkdtempSync(join(tmpdir(), 'imagora-registry-stress-'))
+    const stressStore = new Store(join(stressRoot, 'plugin'))
+    stressStore.setSharedRoot(stressRoot)
+    await stressStore.init()
+    await stressStore.writeRegistry([])
+    const pngWithTag = tag => {
+      const bytes = Buffer.from(PNG)
+      bytes[bytes.length - 1] = tag
+      return bytes
+    }
+    let reading = true
+    let parses = 0
+    let badJson = 0
+    const reader = (async () => {
+      while (reading) {
+        try {
+          JSON.parse(await readFile(stressStore.registryPath, 'utf8'))
+          parses += 1
+        } catch (error) {
+          if (error instanceof SyntaxError) badJson += 1
+        }
+      }
+    })()
+    const stressSaved = await Promise.all(
+      Array.from({ length: 24 }, (_, i) =>
+        stressStore.saveAsset(pngWithTag(200 + i), `stress-${i}.png`, { origin: 'upload' }),
+      ),
+    )
+    reading = false
+    await reader
+    const stressRegistry = JSON.parse(readFileSync(stressStore.registryPath, 'utf8'))
+    check(
+      '注册表读写压力：24 个并发写全部成功、读者只看到完整 JSON',
+      new Set(stressSaved.map(entry => entry.id)).size === 24 &&
+        Object.keys(stressRegistry.images ?? {}).length === 24 &&
+        badJson === 0 &&
+        parses > 0,
+      `写入 24 条 / 读到 ${parses} 次 / 半截 JSON ${badJson} 次`,
+    )
+    rmSync(stressRoot, { recursive: true, force: true })
+  }
+
   // ---------------- 任务池：终态 TTL + 上限 ----------------
   // 回归：插件早期只有数量上限（200）、没有 TTL，跑完的任务连同它的蒙版 Buffer
   // （原图尺寸的 PNG，MB 级）一直挂在内存里，直到被下一次提交挤掉。上游是
@@ -1567,6 +1971,1146 @@ try {
     pollPool.tasks.set(gone.id, gone)
     check('任务池：轮询到过期任务返回 null', pollPool.snapshot('t_gone') === null)
     check('任务池：惰性清理也释放蒙版', gone.mask === null, String(gone.mask?.length ?? 0))
+  }
+
+  // ---------------- L2：API_PATH_<PROFILE> 本机覆盖对齐原版 ----------------
+  // 原版 core/config.py 的 _ENV_OVERRIDE_KEYS: api_paths ← API_PATH_<PROFILE>，
+  // 单一值同时覆盖 generations 与 edits；空白视为未设置；只对当前 profile 生效。
+  {
+    const ovRoot = mkdtempSync(join(tmpdir(), 'imagora-apipath-'))
+    writeFileSync(
+      join(ovRoot, 'config.json'),
+      JSON.stringify({
+        default_profile: 'ov',
+        profiles: {
+          ov: {
+            label: '覆盖夹具',
+            base_url: 'http://127.0.0.1:9/v1',
+            api_paths: { generations: '/profile/gen', edits: '/profile/edit' },
+            default_model: 'ov-model',
+          },
+          other: {
+            label: '无覆盖夹具',
+            base_url: 'http://127.0.0.1:9/v1',
+            api_paths: { generations: '/other/gen', edits: '/other/edit' },
+            default_model: 'ov-model',
+          },
+        },
+      }),
+    )
+    writeFileSync(
+      join(ovRoot, '.env'),
+      ['ACTIVE_PROFILE=ov', 'API_KEY_OV=sk-ov', 'API_PATH_OV=/v1/unified', ''].join('\n'),
+    )
+    const overridden = loadImagoraConfig({ imagoraRoot: ovRoot })
+    check(
+      '配置：API_PATH_<PROFILE> 单一覆盖同时作用于 generations 与 edits',
+      overridden.apiPaths.generations === '/v1/unified' && overridden.apiPaths.edits === '/v1/unified',
+      JSON.stringify(overridden.apiPaths),
+    )
+    const otherProfile = loadImagoraConfig({ imagoraRoot: ovRoot, profile: 'other' })
+    check(
+      '配置：API_PATH_<PROFILE> 只影响当前 profile，别的 profile 仍用 profile.api_paths',
+      otherProfile.apiPaths.generations === '/other/gen' && otherProfile.apiPaths.edits === '/other/edit',
+      JSON.stringify(otherProfile.apiPaths),
+    )
+
+    const blankRoot = mkdtempSync(join(tmpdir(), 'imagora-apipath-blank-'))
+    writeFileSync(
+      join(blankRoot, 'config.json'),
+      JSON.stringify({
+        default_profile: 'ov',
+        profiles: {
+          ov: {
+            label: '空白覆盖夹具',
+            base_url: 'http://127.0.0.1:9/v1',
+            api_paths: { generations: '/profile/gen', edits: '/profile/edit' },
+            default_model: 'ov-model',
+          },
+        },
+      }),
+    )
+    writeFileSync(join(blankRoot, '.env'), 'ACTIVE_PROFILE=ov\nAPI_KEY_OV=sk-ov\nAPI_PATH_OV=   \n')
+    const blank = loadImagoraConfig({ imagoraRoot: blankRoot })
+    check(
+      '配置：空白的 API_PATH_<PROFILE> 视为未设置，回落到 profile.api_paths',
+      blank.apiPaths.generations === '/profile/gen' && blank.apiPaths.edits === '/profile/edit',
+      JSON.stringify(blank.apiPaths),
+    )
+    rmSync(ovRoot, { recursive: true, force: true })
+    rmSync(blankRoot, { recursive: true, force: true })
+  }
+
+  // ---------------- M1：预算文件共用模式固定到 <imagoraRoot>/output/.budget.json ----------------
+  {
+    const budgetRoot = mkdtempSync(join(tmpdir(), 'imagora-budget-shared-'))
+    mkdirSync(join(budgetRoot, 'output'), { recursive: true })
+    writeFileSync(
+      join(budgetRoot, 'config.json'),
+      JSON.stringify({
+        default_profile: 'b',
+        profiles: {
+          b: {
+            label: '预算夹具',
+            base_url: 'http://127.0.0.1:9/v1',
+            default_model: 'b-model',
+            size_options: [{ value: '1024x1024', label: '1K', cost: 0.1 }],
+            models: [{ id: 'b-model' }],
+          },
+        },
+      }),
+    )
+    writeFileSync(join(budgetRoot, '.env'), 'ACTIVE_PROFILE=b\nAPI_KEY_B=sk-b\n')
+    const customBudgetOut = join(budgetRoot, 'my-export')
+    mkdirSync(customBudgetOut, { recursive: true })
+    await fetch(`${base}/settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ imagoraRoot: budgetRoot, outputDir: customBudgetOut }),
+    })
+    await fetch(`${base}/budget`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ dailyLimit: 3.5, singleRunLimit: 0.2 }),
+    })
+    check(
+      '预算共用：自定义 outputDir 时仍写到 <imagoraRoot>/output/.budget.json',
+      existsSync(join(budgetRoot, 'output', '.budget.json')) && !existsSync(join(customBudgetOut, '.budget.json')),
+      `shared=${existsSync(join(budgetRoot, 'output', '.budget.json'))} custom=${existsSync(join(customBudgetOut, '.budget.json'))}`,
+    )
+    const sharedBudgetGet = await fetch(`${base}/budget`).then(res => res.json())
+    check(
+      '预算共用：GET /budget 读固定文件并回传实际路径',
+      sharedBudgetGet.dailyLimit === 3.5 &&
+        sharedBudgetGet.singleRunLimit === 0.2 &&
+        sharedBudgetGet.path === join(budgetRoot, 'output', '.budget.json'),
+      `${sharedBudgetGet.dailyLimit}/${sharedBudgetGet.singleRunLimit} ${sharedBudgetGet.path}`,
+    )
+    const sharedStats = await fetch(`${base}/history/stats`).then(res => res.json())
+    check(
+      '预算共用：/history/stats 的 localBudget 读同一份固定文件',
+      sharedStats.localBudget?.dailyLimit === 3.5 && sharedStats.localBudget?.singleRunLimit === 0.2,
+      JSON.stringify(sharedStats.localBudget ?? null),
+    )
+    // 单次上限 0.05、单价 0.1 → /generate 的闸门必须按固定文件拦（409 overBudget）
+    await fetch(`${base}/budget`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ dailyLimit: 3.5, singleRunLimit: 0.05 }),
+    })
+    const sharedGate = await fetch(`${base}/generate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ prompt: '预算夹具', size: '1024x1024' }),
+    })
+    const sharedGateBody = await sharedGate.json()
+    check(
+      '预算共用：/generate 闸门按固定文件拦截（409 overBudget）',
+      sharedGate.status === 409 && sharedGateBody.overBudget?.settings?.singleRunLimit === 0.05,
+      `${sharedGate.status} ${JSON.stringify(sharedGateBody.overBudget?.settings ?? null)}`,
+    )
+    await fetch(`${base}/budget`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ dailyLimit: 0, singleRunLimit: 0 }),
+    })
+
+    // 插件独用模式保持原样：imagoraRoot 清空后，预算跟随当前输出目录
+    await fetch(`${base}/settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ imagoraRoot: '', outputDir: customBudgetOut }),
+    })
+    await fetch(`${base}/budget`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ dailyLimit: 2.25, singleRunLimit: 0 }),
+    })
+    const soloBudgetGet = await fetch(`${base}/budget`).then(res => res.json())
+    check(
+      '预算独用：imagoraRoot 为空时仍跟随 settings.outputDir（原行为不变）',
+      existsSync(join(customBudgetOut, '.budget.json')) &&
+        soloBudgetGet.dailyLimit === 2.25 &&
+        soloBudgetGet.path === join(customBudgetOut, '.budget.json'),
+      `${soloBudgetGet.dailyLimit} ${soloBudgetGet.path}`,
+    )
+    await fetch(`${base}/budget`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ dailyLimit: 0, singleRunLimit: 0 }),
+    })
+    await fetch(`${base}/settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ outputDir: '' }),
+    })
+    // 夹具根留下的旧预算也清零，避免影响后面的 /generate 用例
+    await fetch(`${base}/budget`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ dailyLimit: 0, singleRunLimit: 0 }),
+    })
+    rmSync(budgetRoot, { recursive: true, force: true })
+  }
+
+  // ---------------- L3：蒙版无底图必须 400，不静默走 txt2img ----------------
+  {
+    const maskRes = await fetch(`${base}/generate`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        prompt: '有蒙版但没有参考图',
+        mask: `data:image/png;base64,${PNG.toString('base64')}`,
+        refIds: [],
+      }),
+    })
+    const maskBody = await maskRes.json()
+    check(
+      'POST /generate 蒙版无底图返回 400（不静默降级 txt2img）',
+      maskRes.status === 400 && /蒙版/.test(maskBody.error || ''),
+      `${maskRes.status} ${maskBody.error || ''}`,
+    )
+  }
+
+  // ---------------- L4：/generate 缺省质量优先 high（与原版一致） ----------------
+  {
+    const qualitySeen = []
+    const qualityRecorder = createServer((req, res) => {
+      const chunks = []
+      req.on('data', chunk => chunks.push(chunk))
+      req.on('end', () => {
+        qualitySeen.push({ path: String(req.url), body: Buffer.concat(chunks).toString('utf8') })
+        res.setHeader('content-type', 'application/json')
+        res.end(JSON.stringify({ data: [{ b64_json: PNG.toString('base64') }] }))
+      })
+    })
+    await new Promise(resolve => qualityRecorder.listen(0, '127.0.0.1', resolve))
+    const qualityOrigin = `http://127.0.0.1:${qualityRecorder.address().port}`
+    const qualityRoot = mkdtempSync(join(tmpdir(), 'imagora-quality-default-'))
+    const writeQualityFixture = (profile, qualities) => {
+      writeFileSync(
+        join(qualityRoot, 'config.json'),
+        JSON.stringify({
+          default_profile: profile,
+          profiles: {
+            [profile]: {
+              label: '质量默认夹具',
+              base_url: qualityOrigin,
+              default_model: 'q-model',
+              quality_options: qualities,
+              size_options: [{ value: '1024x1024', label: '1K', cost: 0 }],
+              models: [{ id: 'q-model' }],
+            },
+          },
+        }),
+      )
+      writeFileSync(join(qualityRoot, '.env'), `ACTIVE_PROFILE=${profile}\nAPI_KEY_${profile.toUpperCase()}=sk-q\n`)
+    }
+    const waitQualityTask = async taskId => {
+      for (let i = 0; i < 100; i += 1) {
+        const snap = await fetch(`${base}/task?id=${encodeURIComponent(taskId)}`).then(res => res.json())
+        if (['done', 'failed', 'cancelled'].includes(snap.status)) return snap
+        await new Promise(resolve => setTimeout(resolve, 30))
+      }
+      return null
+    }
+    const runQualityCase = async (profile, qualities, prompt) => {
+      writeQualityFixture(profile, qualities)
+      await fetch(`${base}/settings`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ imagoraRoot: qualityRoot }),
+      })
+      const before = qualitySeen.length
+      const submitted = await fetch(`${base}/generate`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ prompt, size: '1024x1024' }),
+      }).then(res => res.json())
+      await waitQualityTask(submitted.taskId)
+      for (let i = 0; i < 60 && qualitySeen.length === before; i += 1)
+        await new Promise(resolve => setTimeout(resolve, 30))
+      return qualitySeen.length > before ? JSON.parse(qualitySeen[qualitySeen.length - 1].body) : null
+    }
+    const highBody = await runQualityCase('qh', ['low', 'medium', 'high'], '默认质量：有 high 用 high')
+    check(
+      '/generate 缺省质量：质量档含 high 时用 high（与原版一致）',
+      highBody?.quality === 'high',
+      JSON.stringify(highBody ?? null).slice(0, 120),
+    )
+    const lowBody = await runQualityCase('ql', ['low', 'medium'], '默认质量：无 high 用第一档')
+    check(
+      '/generate 缺省质量：没有 high 时用第一档（low）',
+      lowBody?.quality === 'low',
+      JSON.stringify(lowBody ?? null).slice(0, 120),
+    )
+    await fetch(`${base}/settings`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ imagoraRoot: '' }),
+    })
+    qualityRecorder.close()
+    rmSync(qualityRoot, { recursive: true, force: true })
+  }
+
+  // ---------------- M3：注册表保真 / kind 归位 / 本地时间 / 原版 v1 裸 dict ----------------
+  {
+    const fidRoot = mkdtempSync(join(tmpdir(), 'imagora-registry-fidelity-'))
+    const fidOut = join(fidRoot, 'output')
+    const fidAssets = join(fidOut, '.assets')
+    mkdirSync(fidAssets, { recursive: true })
+    const richId = 'aaaaaaaaaaaa'
+    const legacyUploadId = 'bbbbbbbbbbbb'
+    writeFileSync(join(fidAssets, `canv_${richId}.png`), PNG)
+    writeFileSync(join(fidAssets, `canv_${legacyUploadId}.png`), PNG)
+    writeFileSync(
+      join(fidAssets, 'registry.json'),
+      JSON.stringify(
+        {
+          schemaVersion: 2,
+          images: {
+            [richId]: {
+              id: richId,
+              relPath: `.assets/canv_${richId}.png`,
+              name: 'rich.png',
+              size: PNG.length,
+              ext: 'png',
+              createdAt: '2026-11-01 12:00:00',
+              kind: 'result',
+              sourceKey: 'sub-12345',
+              width: 1,
+              height: 1,
+              format: 'png',
+              customField: { keep: true },
+            },
+            [legacyUploadId]: {
+              id: legacyUploadId,
+              relPath: `.assets/canv_${legacyUploadId}.png`,
+              name: 'legacy-upload.png',
+              size: PNG.length,
+              ext: 'png',
+              createdAt: '2026-11-01 12:01:00',
+              kind: 'upload',
+            },
+          },
+        },
+        null,
+        2,
+      ),
+    )
+    const fidStore = new Store(join(fidRoot, 'plugin'))
+    fidStore.setSharedRoot(fidRoot)
+    await fidStore.init()
+    const beforeStamp = Date.now()
+    const uploadedFile = join(fidOut, 'new-upload.png')
+    writeFileSync(uploadedFile, PNG)
+    await fidStore.register(uploadedFile, { origin: 'upload' })
+    const generatedPng = Buffer.from(PNG)
+    generatedPng[generatedPng.length - 1] = 77
+    await fidStore.saveAsset(generatedPng, 'gen.png', { origin: 'generate' })
+    const afterStamp = Date.now()
+    const fidReg = JSON.parse(readFileSync(join(fidAssets, 'registry.json'), 'utf8'))
+    const rich = fidReg.images?.[richId]
+    check(
+      'M3：往返保真——原版条目的 width/height/format/sourceKey 与未知字段写回不丢',
+      rich?.sourceKey === 'sub-12345' &&
+        rich?.width === 1 &&
+        rich?.height === 1 &&
+        rich?.format === 'png' &&
+        rich?.customField?.keep === true &&
+        rich?.createdAt === '2026-11-01 12:00:00' &&
+        rich?.kind === 'result',
+      JSON.stringify(rich ?? null).slice(0, 160),
+    )
+    const kinds = Object.values(fidReg.images ?? {})
+      .map(row => row.kind)
+      .sort()
+    check(
+      'M3：kind 词表对齐原版——upload→canvas、generate→result，旧值写回归位',
+      kinds.join(',') === 'canvas,canvas,result,result',
+      kinds.join(','),
+    )
+    // 新登记条目的 createdAt 是本地时间：按本地时区解析回 Date 应贴近现在（UTC 写法会差时区小时数）
+    const newRow = Object.values(fidReg.images ?? {}).find(row => row.name === 'new-upload.png')
+    const localMatch = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/.exec(newRow?.createdAt ?? '')
+    const parsedLocal = localMatch
+      ? new Date(
+          Number(localMatch[1]),
+          Number(localMatch[2]) - 1,
+          Number(localMatch[3]),
+          Number(localMatch[4]),
+          Number(localMatch[5]),
+          Number(localMatch[6]),
+        ).getTime()
+      : NaN
+    check(
+      'M3：新条目 createdAt 用本地时间（与原版 time.strftime 同口径）',
+      Number.isFinite(parsedLocal) && parsedLocal >= beforeStamp - 1500 && parsedLocal <= afterStamp + 1500,
+      `${newRow?.createdAt} vs now ${new Date(beforeStamp).toString().slice(0, 24)}`,
+    )
+
+    // 插件独用 v1 格式不夹带内部 raw 字段
+    const soloStore = new Store(join(fidRoot, 'solo'))
+    await soloStore.init()
+    await soloStore.saveAsset(PNG, 'solo.png', { origin: 'upload' })
+    const soloReg = JSON.parse(readFileSync(soloStore.registryPath, 'utf8'))
+    check(
+      'M3：插件独用 v1 格式不夹带内部 raw 字段（格式不变）',
+      soloReg.version === 1 &&
+        soloReg.assets?.length === 1 &&
+        !('raw' in soloReg.assets[0]) &&
+        soloReg.assets[0].origin === 'upload',
+      JSON.stringify(Object.keys(soloReg.assets?.[0] ?? {})),
+    )
+
+    // 原版 v1 裸 dict（{ id: entry }，无 schemaVersion/images/assets）：读得出、再写回成原版 v2 且保留
+    const v1Root = mkdtempSync(join(tmpdir(), 'imagora-registry-v1-'))
+    const v1Out = join(v1Root, 'output')
+    mkdirSync(join(v1Out, '.canvas'), { recursive: true })
+    mkdirSync(join(v1Out, '.assets'), { recursive: true })
+    writeFileSync(join(v1Out, '.canvas', 'canv_v1id.png'), PNG)
+    writeFileSync(
+      join(v1Out, '.assets', 'registry.json'),
+      JSON.stringify({
+        v1id: {
+          id: 'v1id',
+          relPath: '.canvas/canv_v1id.png',
+          name: 'v1-old.png',
+          size: PNG.length,
+          ext: 'png',
+          createdAt: '2025-01-02 03:04:05',
+        },
+      }),
+    )
+    const v1Store = new Store(join(v1Root, 'plugin'))
+    v1Store.setSharedRoot(v1Root)
+    await v1Store.init()
+    const v1Read = await v1Store.readRegistry()
+    check(
+      'M3：兼容原版 v1 裸 dict 读取（relPath 相对 output/ 推导绝对路径）',
+      v1Read.assets.length === 1 &&
+        v1Read.assets[0].id === 'v1id' &&
+        v1Read.assets[0].name === 'v1-old.png' &&
+        existsSync(v1Read.assets[0].absPath) &&
+        v1Read.assets[0].absPath === join(v1Out, '.canvas', 'canv_v1id.png'),
+      `${v1Read.assets.length} 条 ${v1Read.assets[0]?.absPath ?? ''}`,
+    )
+    const v1NewFile = join(v1Out, 'v1-new.png')
+    writeFileSync(v1NewFile, PNG)
+    await v1Store.register(v1NewFile, { origin: 'upload' })
+    const v1After = JSON.parse(readFileSync(join(v1Out, '.assets', 'registry.json'), 'utf8'))
+    check(
+      'M3：v1 裸 dict 读入后再写回为原版 v2，原有条目与字段保留',
+      v1After.schemaVersion === 2 &&
+        v1After.images?.v1id?.name === 'v1-old.png' &&
+        v1After.images?.v1id?.relPath === '.canvas/canv_v1id.png' &&
+        v1After.images?.v1id?.createdAt === '2025-01-02 03:04:05' &&
+        Object.keys(v1After.images ?? {}).length === 2,
+      JSON.stringify(v1After.images?.v1id ?? null),
+    )
+    rmSync(fidRoot, { recursive: true, force: true })
+    rmSync(v1Root, { recursive: true, force: true })
+  }
+
+  // ---------------- M5：共用模式恢复快照用原版命名，原版可按 _recovery_paths 读到 ----------------
+  {
+    const recRoot = mkdtempSync(join(tmpdir(), 'imagora-recovery-compat-'))
+    const recDir = join(recRoot, 'output', 'workflows', '.recovery')
+    mkdirSync(recDir, { recursive: true })
+    const origName = 'recovery_1700000000000000000_0001.json'
+    writeFileSync(
+      join(recDir, origName),
+      JSON.stringify({
+        version: 2,
+        name: 'recovery_1700000000000000000_0001',
+        savedAt: '2023-11-14 22:13:20',
+        nodes: [{ id: 'orig', type: 'prompt', position: { x: 0, y: 0 }, data: {} }],
+        edges: [],
+      }),
+    )
+    const recStore = new Store(join(recRoot, 'plugin'))
+    recStore.setSharedRoot(recRoot)
+    await recStore.init()
+    const first = await recStore.saveRecovery({
+      nodes: [{ id: 'desk-1', type: 'prompt', position: { x: 0, y: 0 }, data: {} }],
+      edges: [],
+    })
+    await new Promise(resolve => setTimeout(resolve, 5))
+    const second = await recStore.saveRecovery({
+      nodes: [{ id: 'desk-2', type: 'prompt', position: { x: 0, y: 0 }, data: {} }],
+      edges: [],
+    })
+    const allNames = readdirSync(recDir).filter(name => name.endsWith('.json'))
+    const deskNames = allNames.filter(name => name !== origName)
+    check(
+      'M5：共用模式快照命名为原版可识别的 recovery_<19位纳秒>_<4位序号>.json',
+      deskNames.length === 2 && deskNames.every(name => /^recovery_\d{19}_\d{4}\.json$/.test(name)),
+      deskNames.join(', '),
+    )
+    // 原版 core/graphstore.py _recovery_paths(): 只收 recovery_*.json，sorted(names, reverse=True)
+    const originalSorted = allNames
+      .filter(name => name.startsWith('recovery_') && name.endsWith('.json'))
+      .sort()
+      .reverse()
+    check(
+      'M5：按原版 _recovery_paths 的字典序倒排，最新一份是 desk 刚写的（原版 recovery_latest 会读到它）',
+      originalSorted[0] === `${second.name}.json` &&
+        second.name > first.name &&
+        second.name > 'recovery_1700000000000000000_0001',
+      `${originalSorted[0]} > ${originalSorted[1]}`,
+    )
+    const savedBody = JSON.parse(readFileSync(join(recDir, `${second.name}.json`), 'utf8'))
+    check(
+      'M5：快照内容是原版认得的 v2 结构（version/name/savedAt/nodes/edges）',
+      savedBody.version === 2 &&
+        savedBody.name === second.name &&
+        savedBody.savedAt === second.savedAt &&
+        /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(savedBody.savedAt) &&
+        Array.isArray(savedBody.nodes) &&
+        Array.isArray(savedBody.edges),
+      `${savedBody.version} ${savedBody.name} ${savedBody.savedAt}`,
+    )
+    check(
+      'M5：desk latestRecovery 仍返回最新一份（节点 desk-2）',
+      (await recStore.latestRecovery())?.nodes?.[0]?.id === 'desk-2',
+    )
+    // P3a：直接调 Store.saveRecovery 也会剥派生字段（routes 传入的是 hydrate 过的节点）；
+    // 文件里只留 registryId，desk latestRecovery 读取时再 hydrate 补回 url/absPath/missing
+    const recAsset = await recStore.saveAsset(PNG, 'rec.png', { origin: 'generate' })
+    const hydratedRec = recStore.hydrate(
+      [
+        {
+          id: 'img-rec',
+          type: 'image',
+          position: { x: 0, y: 0 },
+          data: {
+            registryId: recAsset.id,
+            name: recAsset.name,
+            size: recAsset.size,
+            ext: recAsset.ext,
+            refCount: 0,
+          },
+        },
+      ],
+      await recStore.assetIndex(),
+    )
+    const hydratedHasDerived = Boolean(
+      hydratedRec[0]?.data?.url && hydratedRec[0]?.data?.absPath && hydratedRec[0]?.data?.missing === false,
+    )
+    const cleanSaved = await recStore.saveRecovery({ nodes: hydratedRec, edges: [] })
+    const cleanRaw = JSON.parse(readFileSync(join(recDir, `${cleanSaved.name}.json`), 'utf8'))
+    const cleanData = cleanRaw.nodes?.[0]?.data ?? {}
+    check(
+      'P3a：Store.saveRecovery 落盘剥掉 url/absPath/missing（hydrate 过的节点也不写入）',
+      hydratedHasDerived &&
+        cleanRaw.nodes?.[0]?.data?.registryId === recAsset.id &&
+        !('url' in cleanData) &&
+        !('absPath' in cleanData) &&
+        !('missing' in cleanData),
+      JSON.stringify(Object.keys(cleanData)),
+    )
+    const cleanLatest = await recStore.latestRecovery()
+    // Store.latestRecovery() 只读盘；/recovery/latest 路由在返回前调 hydrate() 补派生字段
+    const cleanImg = recStore
+      .hydrate(cleanLatest?.nodes, await recStore.assetIndex())
+      .find(node => node?.id === 'img-rec')
+    check(
+      'P3a：desk latestRecovery 重新 hydrate 后返回完整图片节点',
+      cleanLatest?.name === cleanSaved.name &&
+        cleanImg?.data?.registryId === recAsset.id &&
+        Boolean(cleanImg?.data?.url?.includes(recAsset.id)) &&
+        Boolean(cleanImg?.data?.absPath && existsSync(cleanImg.data.absPath)) &&
+        cleanImg?.data?.missing === false,
+      JSON.stringify({ name: cleanLatest?.name, url: cleanImg?.data?.url, missing: cleanImg?.data?.missing }),
+    )
+    // 连续写 8 份：desk 只轮转自己的（留最近 5 份），原版那份 recovery_* 不动
+    let lastSaved = second
+    for (let i = 0; i < 6; i += 1) {
+      await new Promise(resolve => setTimeout(resolve, 5))
+      lastSaved = await recStore.saveRecovery({
+        nodes: [{ id: `desk-more-${i}`, type: 'prompt', position: { x: 0, y: 0 }, data: {} }],
+        edges: [],
+      })
+    }
+    const afterRotation = readdirSync(recDir).filter(name => name.endsWith('.json'))
+    const deskAfter = afterRotation.filter(name => name !== origName)
+    check(
+      'M5：desk 轮转只裁自己的快照（留最近 5 份），原版 recovery_* 不动',
+      afterRotation.includes(origName) && deskAfter.length === 5 && deskAfter.includes(`${lastSaved.name}.json`),
+      `desk=${deskAfter.length} orig=${afterRotation.includes(origName)}`,
+    )
+    // 插件独用模式仍用 ISO 命名（不碰原版命名规则）
+    const soloRec = new Store(join(recRoot, 'solo'))
+    await soloRec.init()
+    const soloSaved = await soloRec.saveRecovery({ nodes: [], edges: [] })
+    const soloFiles = readdirSync(soloRec.recoveryDir)
+    check(
+      'M5：插件独用模式仍写 ISO 时间戳命名（保持原行为）',
+      soloFiles.length === 1 &&
+        /^\d{4}-\d{2}-\d{2}T[\d-]+Z\.json$/.test(soloFiles[0]) &&
+        soloSaved.name.startsWith('自动恢复 '),
+      soloFiles.join(', '),
+    )
+    rmSync(recRoot, { recursive: true, force: true })
+  }
+
+  // ---------------- 注册表跨进程锁协议 v1 + fail-closed ----------------
+  // 协议真源：docs/ARCHITECTURE.md「注册表跨进程锁协议 v1」；Python 侧 imagora 必须逐字同协议。
+  {
+    const lockRoot = mkdtempSync(join(tmpdir(), 'imagora-registry-lock-'))
+    const lockAssets = join(lockRoot, 'output', '.assets')
+    const lockDir = join(lockAssets, 'registry.json.lock')
+    const ownerFile = join(lockDir, 'owner.json')
+    mkdirSync(lockAssets, { recursive: true })
+    const makeLockedStore = (opts = {}) => {
+      const store = new Store(join(lockRoot, 'plugin'), { lock: opts })
+      store.setSharedRoot(lockRoot)
+      return store
+    }
+
+    // 1) 正常 acquire / owner.json 字段 / readRegistry 忽略锁 / release 干净
+    {
+      const s1 = makeLockedStore()
+      const token = await s1.acquireRegistryLock()
+      const owner = JSON.parse(readFileSync(ownerFile, 'utf8'))
+      check(
+        '锁协议 v1：acquire 创建 registry.json.lock/owner.json，字段与取值对齐协议',
+        existsSync(lockDir) &&
+          owner.v === 1 &&
+          owner.owner === 'desk-node' &&
+          Number.isInteger(owner.pid) &&
+          owner.token === token &&
+          /^[0-9a-f]{32}$/.test(owner.token) &&
+          Number.isInteger(owner.acquiredAt) &&
+          Number.isInteger(owner.expiresAt) &&
+          owner.expiresAt - owner.acquiredAt === 10000,
+        JSON.stringify(owner),
+      )
+      const duringLock = await s1.readRegistry()
+      check(
+        '锁协议 v1：持有锁时 readRegistry 仍只读 registry.json（锁目录/owner.json 不当资产）',
+        duringLock.assets.length === 0 && readdirSync(lockAssets).includes('registry.json.lock'),
+        readdirSync(lockAssets).join(','),
+      )
+      const released = await s1.releaseRegistryLock(token)
+      check(
+        '锁协议 v1：release 校验自己的 token 后清 owner.json 与 lockDir',
+        released === true && !existsSync(lockDir) && !existsSync(ownerFile),
+        `released=${released}`,
+      )
+      check(
+        '锁协议 v1：release 后无 stale 目录残留',
+        readdirSync(lockAssets).every(name => !name.includes('.stale.') && !name.includes('.release.')),
+        readdirSync(lockAssets).join(','),
+      )
+    }
+
+    // 2) token 不匹配：不删别人的锁
+    {
+      const s2 = makeLockedStore({ token: () => 'a'.repeat(32) })
+      const token = await s2.acquireRegistryLock()
+      const wrong = await s2.releaseRegistryLock('b'.repeat(32))
+      const still = JSON.parse(readFileSync(ownerFile, 'utf8'))
+      check(
+        '锁协议 v1：release token 不匹配 → 不删他人锁（owner 与目录仍在）',
+        wrong === false &&
+          still.token === token &&
+          existsSync(lockDir) &&
+          existsSync(ownerFile) &&
+          !existsSync(`${lockDir}.release.${'b'.repeat(32)}`),
+        `wrong=${wrong} token=${still.token.slice(0, 4)}…`,
+      )
+      await s2.releaseRegistryLock(token)
+    }
+
+    // 3) 未过期锁：等待并在 deadline 抛明确错误；公开 writeRegistry 同样拿不到锁不落盘
+    {
+      const clock = { t: 1_800_000_000_000 }
+      mkdirSync(lockDir, { recursive: true })
+      writeFileSync(
+        ownerFile,
+        JSON.stringify({
+          v: 1,
+          owner: 'imagora-py',
+          pid: 4242,
+          token: 'c'.repeat(32),
+          acquiredAt: clock.t,
+          expiresAt: clock.t + 5000,
+        }),
+      )
+      const waiter = makeLockedStore({
+        now: () => clock.t,
+        sleep: async ms => {
+          clock.t += ms
+        },
+        retryMinMs: 5,
+        retryMaxMs: 5,
+        deadlineMs: 100,
+        ttlMs: 1000,
+        token: () => 'd'.repeat(32),
+      })
+      let lockError = null
+      try {
+        await waiter.acquireRegistryLock()
+      } catch (error) {
+        lockError = error
+      }
+      const ownerAfter = JSON.parse(readFileSync(ownerFile, 'utf8'))
+      check(
+        '锁协议 v1：持有未过期锁时等待并在 deadline 抛明确错误（绝不无锁写）',
+        Boolean(lockError) &&
+          /注册表正被其他进程写入，请稍后重试（registry\.json\.lock）/.test(lockError.message) &&
+          clock.t >= 1_800_000_000_100 &&
+          ownerAfter.token === 'c'.repeat(32) &&
+          existsSync(ownerFile) &&
+          !existsSync(`${lockDir}.stale.${'d'.repeat(32)}`),
+        `err=${lockError?.message} clock+${clock.t - 1_800_000_000_000}`,
+      )
+      const fakeRegistry = join(lockAssets, 'registry.json')
+      let writeErr = null
+      try {
+        await waiter.writeRegistry([])
+      } catch (error) {
+        writeErr = error
+      }
+      check(
+        '锁协议 v1：公开 writeRegistry 也走跨进程锁（拿不到锁时不落盘）',
+        Boolean(writeErr) &&
+          /注册表正被其他进程写入/.test(writeErr.message) &&
+          !existsSync(fakeRegistry) &&
+          JSON.parse(readFileSync(ownerFile, 'utf8')).token === 'c'.repeat(32),
+        writeErr?.message ?? 'resolved',
+      )
+      rmSync(lockDir, { recursive: true, force: true })
+    }
+
+    // 4) 过期锁被接管，stale 目录清理
+    {
+      const clock = { t: 1_800_000_000_000 }
+      mkdirSync(lockDir, { recursive: true })
+      writeFileSync(
+        ownerFile,
+        JSON.stringify({
+          v: 1,
+          owner: 'imagora-py',
+          pid: 1,
+          token: 'e'.repeat(32),
+          acquiredAt: clock.t - 20_000,
+          expiresAt: clock.t - 10_000,
+        }),
+      )
+      const taker = makeLockedStore({
+        now: () => clock.t,
+        sleep: async ms => {
+          clock.t += ms
+        },
+        retryMinMs: 5,
+        retryMaxMs: 5,
+        deadlineMs: 200,
+        ttlMs: 1000,
+        token: () => 'f'.repeat(32),
+      })
+      const token = await taker.acquireRegistryLock()
+      const ownerAfter = JSON.parse(readFileSync(ownerFile, 'utf8'))
+      const staleDir = `${lockDir}.stale.${'f'.repeat(32)}`
+      check(
+        '锁协议 v1：过期锁被接管（新 owner 写入，stale 目录已清理）',
+        token === 'f'.repeat(32) &&
+          ownerAfter.token === token &&
+          ownerAfter.owner === 'desk-node' &&
+          !existsSync(staleDir),
+        JSON.stringify({ token: ownerAfter.token.slice(0, 4), stale: existsSync(staleDir) }),
+      )
+      await taker.releaseRegistryLock(token)
+    }
+
+    // 5) owner 元数据半写：目录仍新（<2s）等待；目录 mtime 老于 2s 按过期接管
+    {
+      const clock = { t: 1_800_000_000_000 }
+      mkdirSync(lockDir, { recursive: true })
+      writeFileSync(ownerFile, '{ 半截元数据', 'utf8')
+      utimesSync(lockDir, new Date(clock.t), new Date(clock.t))
+      const freshWaiter = makeLockedStore({
+        now: () => clock.t,
+        sleep: async ms => {
+          clock.t += ms
+        },
+        retryMinMs: 5,
+        retryMaxMs: 5,
+        deadlineMs: 30,
+        staleGraceMs: 2000,
+        token: () => '1'.repeat(32),
+      })
+      let freshErr = null
+      try {
+        await freshWaiter.acquireRegistryLock()
+      } catch (error) {
+        freshErr = error
+      }
+      check(
+        '锁协议 v1：owner 半写但锁目录仍新（<2s）→ 等待直到 deadline，不抢',
+        Boolean(freshErr) &&
+          /注册表正被其他进程写入/.test(freshErr.message) &&
+          existsSync(lockDir) &&
+          readFileSync(ownerFile, 'utf8') === '{ 半截元数据',
+        freshErr?.message ?? 'acquired',
+      )
+      utimesSync(lockDir, new Date(clock.t - 5000), new Date(clock.t - 5000))
+      const oldTaker = makeLockedStore({
+        now: () => clock.t,
+        sleep: async ms => {
+          clock.t += ms
+        },
+        retryMinMs: 5,
+        retryMaxMs: 5,
+        deadlineMs: 200,
+        staleGraceMs: 2000,
+        token: () => '2'.repeat(32),
+      })
+      const oldToken = await oldTaker.acquireRegistryLock()
+      check(
+        '锁协议 v1：owner 缺失/半写且锁目录 mtime 超 2s → 按过期锁接管并清理 stale',
+        oldToken === '2'.repeat(32) &&
+          JSON.parse(readFileSync(ownerFile, 'utf8')).token === oldToken &&
+          !existsSync(`${lockDir}.stale.${'2'.repeat(32)}`),
+      )
+      await oldTaker.releaseRegistryLock(oldToken)
+    }
+
+    // 6) 观察 token 变化：不误删新主人的锁，原 lockDir 不存在时 rename 回去
+    {
+      const clock = { t: 1_800_000_000_000 }
+      mkdirSync(lockDir, { recursive: true })
+      writeFileSync(
+        ownerFile,
+        JSON.stringify({
+          v: 1,
+          owner: 'imagora-py',
+          pid: 2,
+          token: '9'.repeat(32),
+          acquiredAt: clock.t - 20_000,
+          expiresAt: clock.t - 10_000,
+        }),
+      )
+      let renamed = false
+      const newOwner = {
+        v: 1,
+        owner: 'imagora-py',
+        pid: 3,
+        token: '8'.repeat(32),
+        acquiredAt: clock.t,
+        expiresAt: clock.t + 60_000,
+      }
+      const contender = makeLockedStore({
+        now: () => clock.t,
+        sleep: async ms => {
+          clock.t += ms
+        },
+        retryMinMs: 5,
+        retryMaxMs: 5,
+        deadlineMs: 60,
+        staleGraceMs: 2000,
+        token: () => '7'.repeat(32),
+        rename: async (from, to) => {
+          // 模拟：读到旧 token 之后、动手 rename 之前，新主人已把自己的 owner 写进来
+          if (!renamed && from === lockDir && to === `${lockDir}.stale.${'7'.repeat(32)}`) {
+            renamed = true
+            writeFileSync(ownerFile, JSON.stringify(newOwner), 'utf8')
+          }
+          return renameWithRetry(from, to)
+        },
+      })
+      let raceErr = null
+      try {
+        await contender.acquireRegistryLock()
+      } catch (error) {
+        raceErr = error
+      }
+      const ownerNow = JSON.parse(readFileSync(ownerFile, 'utf8'))
+      const staleOfContender = `${lockDir}.stale.${'7'.repeat(32)}`
+      check(
+        '锁协议 v1：接管时发现 token 已换 → 不删对方锁、原 lockDir 不存在则 rename 回去',
+        renamed === true &&
+          Boolean(raceErr) &&
+          /注册表正被其他进程写入/.test(raceErr.message) &&
+          ownerNow.token === newOwner.token &&
+          existsSync(lockDir) &&
+          !existsSync(staleOfContender),
+        `renamed=${renamed} token=${ownerNow.token.slice(0, 4)} stale=${existsSync(staleOfContender)}`,
+      )
+      rmSync(lockDir, { recursive: true, force: true })
+    }
+
+    // 6b) 对抗：A 读到过期旧 owner 后、rename 前，新主人 B 刚 mkdir 且尚未写 owner.json。
+    // A 不能把 B 的新锁当 stale 删掉——mtime 仍新鲜（<2s）→ 不删、尽量 rename 回、退避到 deadline。
+    {
+      const clock = { t: Date.now() }
+      const staleToken = '5'.repeat(32)
+      const contenderToken = '6'.repeat(32)
+      const bToken = '4'.repeat(32)
+      mkdirSync(lockDir, { recursive: true })
+      writeFileSync(
+        ownerFile,
+        JSON.stringify({
+          v: 1,
+          owner: 'imagora-py',
+          pid: 2,
+          token: staleToken,
+          acquiredAt: clock.t - 20_000,
+          expiresAt: clock.t - 10_000,
+        }),
+      )
+      const staleDirOfContender = `${lockDir}.stale.${contenderToken}`
+      let swapped = false
+      const sawRestored = []
+      const contender = makeLockedStore({
+        now: () => clock.t,
+        sleep: async ms => {
+          clock.t += ms
+          if (swapped) sawRestored.push(existsSync(lockDir) && !existsSync(staleDirOfContender))
+        },
+        retryMinMs: 5,
+        retryMaxMs: 5,
+        deadlineMs: 25,
+        staleGraceMs: 2000,
+        token: () => contenderToken,
+        rename: async (from, to) => {
+          if (!swapped && from === lockDir && to === staleDirOfContender) {
+            swapped = true
+            // 模拟新主人 B 刚接管并 mkdir 了新锁：旧 owner 已删、目录刚建、owner.json 还没写
+            rmSync(ownerFile, { force: true })
+            utimesSync(lockDir, new Date(clock.t), new Date(clock.t))
+          }
+          return renameWithRetry(from, to)
+        },
+      })
+      let freshErr = null
+      try {
+        await contender.acquireRegistryLock()
+      } catch (error) {
+        freshErr = error
+      }
+      const bOwner = {
+        v: 1,
+        owner: 'imagora-py',
+        pid: 5,
+        token: bToken,
+        acquiredAt: clock.t,
+        expiresAt: clock.t + 60_000,
+      }
+      // A 超时退出后 B 把 owner.json 写完：B 的锁必须完好（单主人），A 没删它
+      writeFileSync(ownerFile, JSON.stringify(bOwner), 'utf8')
+      const finalOwner = JSON.parse(readFileSync(ownerFile, 'utf8'))
+      check(
+        '锁协议 v1：fresh 无 owner 目录被接管 → 不误删新主人锁、rename 回去、最终单主人',
+        swapped === true &&
+          Boolean(freshErr) &&
+          /注册表正被其他进程写入/.test(freshErr.message) &&
+          sawRestored.length > 0 &&
+          sawRestored.every(Boolean) &&
+          existsSync(lockDir) &&
+          !existsSync(staleDirOfContender) &&
+          finalOwner.token === bToken,
+        `swapped=${swapped} restored=${sawRestored.length} stale=${existsSync(staleDirOfContender)} token=${finalOwner.token.slice(0, 4)}`,
+      )
+      // 另一个 store 在 B 持锁（未过期）时抢锁 → deadline 失败且不破坏 B：最终只有 B 一个主人
+      const outsider = makeLockedStore({
+        now: () => clock.t + 10,
+        sleep: async ms => {
+          clock.t += ms
+        },
+        retryMinMs: 5,
+        retryMaxMs: 5,
+        deadlineMs: 20,
+        staleGraceMs: 2000,
+        token: () => '3'.repeat(32),
+      })
+      let outsiderErr = null
+      try {
+        await outsider.acquireRegistryLock()
+      } catch (error) {
+        outsiderErr = error
+      }
+      const afterOutsider = JSON.parse(readFileSync(ownerFile, 'utf8'))
+      check(
+        '锁协议 v1：fresh 对抗后 B 是唯一主人（外人抢锁 deadline 失败，B 的 owner 不变）',
+        Boolean(outsiderErr) &&
+          /注册表正被其他进程写入/.test(outsiderErr.message) &&
+          afterOutsider.token === bToken &&
+          existsSync(lockDir) &&
+          readdirSync(lockAssets).filter(name => name.startsWith('registry.json.lock')).length === 1,
+        `owner=${afterOutsider.token.slice(0, 4)} entries=${readdirSync(lockAssets)
+          .filter(name => name.startsWith('registry.json.lock'))
+          .join(',')}`,
+      )
+      rmSync(lockDir, { recursive: true, force: true })
+    }
+
+    // 6c) release TOCTOU：release 先把 lockDir 挪到 .release.<token>；即使读到自己 token 之后
+    // 新主人 B 立刻建了新 lockDir 并写 owner，A 删除的也只是自己的 release 目录，不删 B 的锁。
+    {
+      const aToken = 'ab'.repeat(16)
+      const bToken = 'cd'.repeat(16)
+      let injectedB = false
+      const releaser = makeLockedStore({
+        token: () => aToken,
+        rename: async (from, to) => {
+          await renameWithRetry(from, to)
+          if (!injectedB && from === lockDir && to === `${lockDir}.release.${aToken}`) {
+            injectedB = true
+            mkdirSync(lockDir, { recursive: true })
+            writeFileSync(
+              ownerFile,
+              JSON.stringify({
+                v: 1,
+                owner: 'imagora-py',
+                pid: 77,
+                token: bToken,
+                acquiredAt: Date.now(),
+                expiresAt: Date.now() + 60_000,
+              }),
+              'utf8',
+            )
+          }
+        },
+      })
+      const acquiredA = await releaser.acquireRegistryLock()
+      const releasedA = await releaser.releaseRegistryLock(acquiredA)
+      const bOwnerNow = JSON.parse(readFileSync(ownerFile, 'utf8'))
+      check(
+        '锁协议 v1：release 只删自己的 .release.<token> 目录；此时新主人新建的 lockDir/owner 不被删',
+        acquiredA === aToken &&
+          releasedA === true &&
+          injectedB === true &&
+          bOwnerNow.token === bToken &&
+          existsSync(lockDir) &&
+          !existsSync(`${lockDir}.release.${aToken}`),
+        `released=${releasedA} token=${bOwnerNow.token.slice(0, 4)}`,
+      )
+      rmSync(lockDir, { recursive: true, force: true })
+    }
+
+    // 7) 损坏 registry fail-closed：三条变更路径都抛错、原字节不动、无锁/tmp/孤儿资产
+    {
+      const corruptRoot = mkdtempSync(join(tmpdir(), 'imagora-registry-corrupt-'))
+      const corruptAssets = join(corruptRoot, 'output', '.assets')
+      mkdirSync(corruptAssets, { recursive: true })
+      const registryFile = join(corruptAssets, 'registry.json')
+      const corruptBytes = Buffer.from('{"schemaVersion":2,"images":{"half":', 'utf8')
+      writeFileSync(registryFile, corruptBytes)
+      const corruptStore = new Store(join(corruptRoot, 'plugin'))
+      corruptStore.setSharedRoot(corruptRoot)
+      await corruptStore.init()
+      const assetSource = join(corruptRoot, 'source.png')
+      writeFileSync(assetSource, PNG)
+      const errs = []
+      for (const [name, fn] of [
+        ['register', () => corruptStore.register(assetSource, { origin: 'upload' })],
+        ['saveAsset', () => corruptStore.saveAsset(PNG, 'should-not-write.png', { origin: 'upload' })],
+        ['removeAsset', () => corruptStore.removeAsset('whatever')],
+      ]) {
+        try {
+          await fn()
+          errs.push(`${name}:resolved`)
+        } catch (error) {
+          errs.push(`${name}:${error?.code || 'ERR'}`)
+        }
+      }
+      const afterBytes = readFileSync(registryFile)
+      const leftovers = readdirSync(corruptAssets)
+      check(
+        'fail-closed：损坏 registry 上 register/saveAsset/removeAsset 均抛错且原文件字节不变',
+        errs.every(row => row.endsWith(':EREGISTRYCORRUPT')) && afterBytes.equals(corruptBytes),
+        errs.join(', '),
+      )
+      check(
+        'fail-closed：失败后无锁目录、无 .tmp 残留、saveAsset 未写资产文件',
+        !existsSync(join(corruptAssets, 'registry.json.lock')) &&
+          leftovers.every(name => name !== 'registry.json.lock' && !name.endsWith('.tmp')) &&
+          !leftovers.some(name => name.includes('should-not-write')) &&
+          leftovers.length === 1,
+        leftovers.join(', '),
+      )
+      const badShape = Buffer.from('{"schemaVersion":2}', 'utf8')
+      writeFileSync(registryFile, badShape)
+      let shapeErr = null
+      try {
+        await corruptStore.register(assetSource, { origin: 'upload' })
+      } catch (error) {
+        shapeErr = error
+      }
+      check(
+        'fail-closed：合法 JSON 但结构非法也拒绝写入（不把坏结构覆盖成单条），无锁残留',
+        shapeErr?.code === 'EREGISTRYCORRUPT' &&
+          readFileSync(registryFile).equals(badShape) &&
+          !existsSync(join(corruptAssets, 'registry.json.lock')),
+        shapeErr?.message ?? 'resolved',
+      )
+      // 合法外壳里的非法 entry：strict 必须整表拒绝，不能静默过滤/跳过
+      const badEntries = [
+        ['v2 images 非对象（"oops"）', '{"schemaVersion":2,"images":{"bad":"oops"}}'],
+        ['v2 images 为 null', '{"schemaVersion":2,"images":{"bad":null}}'],
+        ['v2 images 缺 id', '{"schemaVersion":2,"images":{"bad":{"name":"no-id"}}}'],
+        ['插件 v1 assets 含非对象（"oops"）', '{"version":1,"assets":["oops"]}'],
+        ['插件 v1 assets 缺 id', '{"version":1,"assets":[{"name":"no-id"}]}'],
+        ['原版 v1 裸 dict 含非对象（"oops"）', '{"bad":"oops"}'],
+      ]
+      for (const [label, raw] of badEntries) {
+        const bytes = Buffer.from(raw, 'utf8')
+        writeFileSync(registryFile, bytes)
+        const shapeErrs = []
+        for (const [op, fn] of [
+          ['register', () => corruptStore.register(assetSource, { origin: 'upload' })],
+          ['saveAsset', () => corruptStore.saveAsset(PNG, 'should-not-write-shape.png', { origin: 'upload' })],
+          ['removeAsset', () => corruptStore.removeAsset('whatever')],
+        ]) {
+          try {
+            await fn()
+            shapeErrs.push(`${op}:resolved`)
+          } catch (error) {
+            shapeErrs.push(`${op}:${error?.code || 'ERR'}`)
+          }
+        }
+        const leftoverNow = readdirSync(corruptAssets)
+        check(
+          `fail-closed：${label} → 三条变更路径均抛 EREGISTRYCORRUPT、原字节不动、无锁/tmp 残留`,
+          shapeErrs.every(row => row.endsWith(':EREGISTRYCORRUPT')) &&
+            readFileSync(registryFile).equals(bytes) &&
+            !existsSync(join(corruptAssets, 'registry.json.lock')) &&
+            leftoverNow.length === 1 &&
+            leftoverNow[0] === 'registry.json' &&
+            leftoverNow.every(name => !name.endsWith('.tmp')),
+          shapeErrs.join(', '),
+        )
+      }
+      rmSync(corruptRoot, { recursive: true, force: true })
+    }
+
+    // 8) 资产与工作流原子写：无 .tmp 残留，内容完整
+    {
+      const atomicRoot = mkdtempSync(join(tmpdir(), 'imagora-atomic-write-'))
+      const atomicStore = new Store(join(atomicRoot, 'plugin'))
+      atomicStore.setSharedRoot(atomicRoot)
+      await atomicStore.init()
+      const entry = await atomicStore.saveAsset(PNG, 'atomic.png', { origin: 'generate' })
+      const wf = await atomicStore.saveWorkflow('atomic-wf', { nodes: [], edges: [] })
+      const assetsLeft = readdirSync(atomicStore.assetsDir)
+      const workflowsLeft = readdirSync(atomicStore.workflowsDir)
+      const wfData = JSON.parse(readFileSync(join(atomicStore.workflowsDir, 'atomic-wf.json'), 'utf8'))
+      check(
+        '原子写：资产与工作流落盘后无 .tmp 残留，工作流内容完整',
+        assetsLeft.every(name => !name.endsWith('.tmp')) &&
+          workflowsLeft.every(name => !name.endsWith('.tmp')) &&
+          wf.ok === true &&
+          wfData.version === 2 &&
+          wfData.name === 'atomic-wf' &&
+          existsSync(entry.absPath),
+        `assets=${assetsLeft.join(',')} workflows=${workflowsLeft.join(',')}`,
+      )
+      rmSync(atomicRoot, { recursive: true, force: true })
+    }
+
+    rmSync(lockRoot, { recursive: true, force: true })
   }
 } finally {
   server.close()

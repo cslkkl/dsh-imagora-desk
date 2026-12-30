@@ -1,4 +1,5 @@
-// 本机预算设置：读写 `<输出目录>/.budget.json`，以及「当次 / 当日」超限判定。
+// 本机预算设置：读写 `<imagoraRoot>/output/.budget.json`（共用模式固定，对齐原版 core/cost.py；
+// 插件独用模式跟随当前输出目录），以及「当次 / 当日」超限判定。
 //
 // 照搬 Imagora 的 core/cost.py（normalize_budget / load_budget / save_budget / check_budget），
 // 包括最关键的那条语义：**超限只是「需要确认」，不是硬拦**。
@@ -28,7 +29,7 @@ function toNumber(value, fallback = 0) {
   return Number.isFinite(parsed) ? parsed : fallback
 }
 
-/** 预算文件路径：落在**当前生效的输出目录**下（与原版同一个落点） */
+/** 预算文件路径：由调用方给预算目录（共用模式固定 `<imagoraRoot>/output`，独用模式为当前输出目录） */
 export function budgetPath(outputDir) {
   return outputDir ? join(String(outputDir), BUDGET_FILE) : ''
 }

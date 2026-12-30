@@ -215,12 +215,12 @@ export function loadImagoraConfig(settings) {
   if (transport.problems.length) {
     issues.push(...transport.problems.map(problem => `transport 配置被忽略：${problem}`))
   }
+  // 接口路径本机覆盖：与原版 core/config.py 的 _ENV_OVERRIDE_KEYS 同口径 ——
+  // 单一键 API_PATH_<PROFILE> 同时覆盖 generations 与 edits（空白视为未设置）。
+  const apiPathOverride = String(env[`API_PATH_${profileName.toUpperCase()}`] || '').trim()
   const apiPaths = {
-    generations:
-      env[`PATH_GENERATIONS_${profileName.toUpperCase()}`] ||
-      profile.api_paths?.generations ||
-      '/v1/images/generations',
-    edits: env[`PATH_EDITS_${profileName.toUpperCase()}`] || profile.api_paths?.edits || '/v1/images/edits',
+    generations: apiPathOverride || profile.api_paths?.generations || '/v1/images/generations',
+    edits: apiPathOverride || profile.api_paths?.edits || '/v1/images/edits',
   }
 
   const models = Array.isArray(profile.models) ? profile.models.filter(row => row && row.id) : []
