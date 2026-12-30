@@ -59,11 +59,11 @@
       "versions": [
         {
           "version": "0.2.0",
-          "publishTimestamp": 1798602470,
+          "publishTimestamp": 1798602667,
           "source": {
             "type": "git",
             "url": "https://github.com/cslkkl/dsh-imagora-desk",
-            "commit": "f385666e46418efb071565900853d79c77d1612c"
+            "commit": "0c2daca304d32fc74bddcdbce4fa853c008ae01b"
           },
           "engines": {
             "dsh": ">=0.2.1-rc.5 <0.3.0 || ^0.3.0-rc.1 || ^0.4.0-alpha.1"
