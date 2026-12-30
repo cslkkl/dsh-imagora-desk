@@ -52,21 +52,30 @@
       },
       "metadata": {
         "category": "ui",
-        "keywords": ["dsh", "deepseek-harness", "dsh-plugin", "imagora", "canvas", "image-generation"],
-        "labels": ["byok"],
+        "keywords": [
+          "dsh",
+          "deepseek-harness",
+          "dsh-plugin",
+          "imagora",
+          "canvas",
+          "image-generation"
+        ],
+        "labels": [
+          "byok"
+        ],
         "sortKeys": {}
       },
       "versions": [
         {
-          "version": "0.1.0",
-          "publishTimestamp": 1794023543,
+          "version": "0.2.0",
+          "publishTimestamp": 1798602470,
           "source": {
             "type": "git",
             "url": "https://github.com/cslkkl/dsh-imagora-desk",
-            "commit": "8aa0c14ab943f28e137e2f76849c2c521fc674ee"
+            "commit": "f385666e46418efb071565900853d79c77d1612c"
           },
           "engines": {
-            "dsh": ">=0.2.1-rc.5 <0.3.0"
+            "dsh": ">=0.2.1-rc.5 <0.3.0 || ^0.3.0-rc.1 || ^0.4.0-alpha.1"
           }
         }
       ]
