@@ -52,17 +52,8 @@
       },
       "metadata": {
         "category": "ui",
-        "keywords": [
-          "dsh",
-          "deepseek-harness",
-          "dsh-plugin",
-          "imagora",
-          "canvas",
-          "image-generation"
-        ],
-        "labels": [
-          "byok"
-        ],
+        "keywords": ["dsh", "deepseek-harness", "dsh-plugin", "imagora", "canvas", "image-generation"],
+        "labels": ["byok"],
         "sortKeys": {}
       },
       "versions": [
